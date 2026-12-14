@@ -36,12 +36,10 @@ jobs:
           if [[ "${{ github.event_name }}" == "workflow_dispatch" && -n "${{ inputs.tag }}" ]]; then
             TAG="${{ inputs.tag }}"
             [[ "$TAG" != v* ]] && TAG="v$TAG"
-            if ! git ls-remote --tags origin "refs/tags/$TAG" | grep -q "$TAG"; then
-              git config user.name "github-actions[bot]"
-              git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
-              git tag "$TAG"
-              git push origin "$TAG"
-            fi
+            git config user.name "github-actions[bot]"
+            git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+            git tag -f "$TAG"
+            git push -f origin "$TAG"
             echo "should_release=true" >> "$GITHUB_OUTPUT"
             echo "release_tag=$TAG" >> "$GITHUB_OUTPUT"
           elif [[ "${{ github.ref }}" == refs/tags/v* ]]; then
@@ -63,8 +61,7 @@ jobs:
       - uses: actions/setup-node@v4
         with:
           node-version: 22
-          cache: npm
-      - run: npm ci || npm install
+      - run: npm install
       - run: npm run build
       - name: Preserve live encrypted snapshots if present on data branch
         continue-on-error: true
@@ -94,12 +91,11 @@ jobs:
       - uses: actions/setup-node@v4
         with:
           node-version: 22
-          cache: npm
       - uses: dtolnay/rust-toolchain@stable
       - uses: swatinem/rust-cache@v2
         with:
           workspaces: "./src-tauri -> target"
-      - run: npm ci || npm install
+      - run: npm install
       - name: Build Tauri Windows Installer
         env:
           TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
@@ -127,7 +123,6 @@ jobs:
       - uses: actions/setup-node@v4
         with:
           node-version: 22
-          cache: npm
       - uses: actions/setup-java@v4
         with:
           distribution: temurin
@@ -144,7 +139,7 @@ jobs:
       - uses: swatinem/rust-cache@v2
         with:
           workspaces: "./src-tauri -> target"
-      - run: npm ci || npm install
+      - run: npm install
       - name: Initialize & Build Android APK
         run: |
           npx tauri android init --ci
