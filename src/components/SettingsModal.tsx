@@ -1,6 +1,7 @@
 import React, { useState } from "react";
-import { Copy, Eye, EyeOff, KeyRound, Lock, Save, Server, ShieldAlert, Trash2, X } from "lucide-react";
+import { Copy, Download, Eye, EyeOff, KeyRound, Lock, RefreshCw, Save, Server, ShieldAlert, Trash2, X } from "lucide-react";
 import { PV_PLATFORMS } from "../data/platforms";
+import { APP_VERSION, checkForAppUpdate, installAppUpdate, UpdateCheckInfo } from "../services/updaterService";
 import { AppSettings, PlatformCredential } from "../types/solar";
 
 interface Props {
@@ -28,6 +29,10 @@ export const SettingsModal: React.FC<Props> = ({
   const [draft, setDraft] = useState<AppSettings>(settings);
   const [credDraft, setCredDraft] = useState<Record<string, PlatformCredential>>(credentials);
   const [showPwd, setShowPwd] = useState<Record<string, boolean>>({});
+  const [checkingUpd, setCheckingUpd] = useState(false);
+  const [installingUpd, setInstallingUpd] = useState(false);
+  const [downloadPct, setDownloadPct] = useState<number>(0);
+  const [updateInfo, setUpdateInfo] = useState<{ remoteVer: string; info: UpdateCheckInfo } | null>(null);
 
   if (!open) return null;
 
@@ -65,6 +70,41 @@ export const SettingsModal: React.FC<Props> = ({
     }
   };
 
+  const handleCheckUpdate = async () => {
+    setCheckingUpd(true);
+    try {
+      const repo = draft.githubOwner && draft.githubRepo
+        ? `${draft.githubOwner}/${draft.githubRepo}`
+        : "kxsswd/Solar-Ops-Workbench";
+      const res = await checkForAppUpdate(repo);
+      if (res.hasNew) {
+        setUpdateInfo({ remoteVer: res.remoteVer, info: res.info });
+        onNotify(`发现新版本 v${res.remoteVer}，可直接点击「一键升级」。`);
+      } else {
+        setUpdateInfo(null);
+        onNotify(`当前 v${APP_VERSION} 已是最新版本。`);
+      }
+    } catch (e: any) {
+      onNotify(e?.message || "检查更新失败", true);
+    } finally {
+      setCheckingUpd(false);
+    }
+  };
+
+  const handleInstallUpdate = async () => {
+    if (!updateInfo) return;
+    setInstallingUpd(true);
+    setDownloadPct(0);
+    try {
+      const msg = await installAppUpdate(updateInfo.info, (pct) => setDownloadPct(pct));
+      onNotify(msg);
+    } catch (e: any) {
+      onNotify(e?.message || "升级失败", true);
+    } finally {
+      setInstallingUpd(false);
+    }
+  };
+
   return (
     <div className="fixed inset-0 z-50 flex items-center justify-center p-3 sm:p-4 bg-slate-900/45 backdrop-blur-[2px]" onClick={onClose}>
       <div
@@ -74,7 +114,7 @@ export const SettingsModal: React.FC<Props> = ({
         <div className="p-4 border-b border-slate-200 flex items-center justify-between">
           <div>
             <h2 className="text-base font-bold text-slate-900">工作台设置与本地账号中心</h2>
-            <p className="text-xs text-slate-500">所有账号密码、加密口令与 Token 仅保存在当前设备本地</p>
+            <p className="text-xs text-slate-500">当前版本 v{APP_VERSION} · 所有账号密码与口令仅存当前设备本地</p>
           </div>
           <button onClick={onClose} className="p-2 rounded-xl hover:bg-slate-100 text-slate-500">
             <X className="w-5 h-5" />
@@ -98,7 +138,7 @@ export const SettingsModal: React.FC<Props> = ({
             }`}
           >
             <Server className="w-3.5 h-3.5" />
-            数据源与同步（方案 B / 预留服务器）
+            数据源、同步与版本更新
           </button>
         </div>
 
@@ -166,6 +206,49 @@ export const SettingsModal: React.FC<Props> = ({
 
           {tab === "sync" && (
             <div className="space-y-4 text-xs">
+              {/* 三端应用内更新卡片 */}
+              <div className="bg-teal-50/70 border border-teal-200 rounded-xl p-3.5 space-y-2.5">
+                <div className="flex items-center justify-between gap-2">
+                  <div>
+                    <div className="font-bold text-teal-900">软件版本与一键更新（v{APP_VERSION}）</div>
+                    <div className="text-[11px] text-teal-800/80 mt-0.5">
+                      Windows/Android 支持应用内自动下载并拉起安装，iOS 网页版一键刷新缓存
+                    </div>
+                  </div>
+                  <button
+                    type="button"
+                    onClick={handleCheckUpdate}
+                    disabled={checkingUpd || installingUpd}
+                    className="px-3 py-1.5 rounded-lg bg-teal-700 hover:bg-teal-800 text-white font-semibold inline-flex items-center gap-1.5 shrink-0 disabled:opacity-50"
+                  >
+                    <RefreshCw className={`w-3.5 h-3.5 ${checkingUpd ? "animate-spin" : ""}`} />
+                    检查更新
+                  </button>
+                </div>
+
+                {updateInfo && (
+                  <div className="bg-white border border-teal-200 rounded-lg p-3 space-y-2">
+                    <div className="flex items-center justify-between">
+                      <span className="font-bold text-slate-900">发现新版本 v{updateInfo.remoteVer}</span>
+                      <button
+                        type="button"
+                        onClick={handleInstallUpdate}
+                        disabled={installingUpd}
+                        className="px-3 py-1.5 rounded-lg bg-slate-900 hover:bg-slate-800 text-white font-semibold inline-flex items-center gap-1.5 disabled:opacity-50"
+                      >
+                        <Download className="w-3.5 h-3.5" />
+                        {installingUpd ? `下载中 ${downloadPct}%` : "一键升级"}
+                      </button>
+                    </div>
+                    {installingUpd && (
+                      <div className="w-full h-1.5 bg-slate-100 rounded-full overflow-hidden">
+                        <div className="h-full bg-teal-600 transition-all" style={{ width: `${downloadPct}%` }} />
+                      </div>
+                    )}
+                  </div>
+                )}
+              </div>
+
               <div>
                 <label className="block font-semibold text-slate-700 mb-1.5">运行模式</label>
                 <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
@@ -192,7 +275,6 @@ export const SettingsModal: React.FC<Props> = ({
                 </div>
               </div>
 
-              {/* 加密口令 */}
               <div className="bg-slate-50 border border-slate-200 rounded-xl p-3 space-y-2">
                 <div className="flex items-center gap-1.5 font-semibold text-slate-800">
                   <Lock className="w-3.5 h-3.5 text-teal-700" />
@@ -223,7 +305,7 @@ export const SettingsModal: React.FC<Props> = ({
                     <label className="block text-slate-500 mb-1">GitHub 仓库名</label>
                     <input
                       type="text"
-                      placeholder="solar-ops-workbench"
+                      placeholder="Solar-Ops-Workbench"
                       value={draft.githubRepo}
                       onChange={(e) => setDraft({ ...draft, githubRepo: e.target.value })}
                       className="w-full px-3 py-2 border border-slate-200 rounded-lg"

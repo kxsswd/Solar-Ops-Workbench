@@ -1,7 +1,7 @@
 {
   "name": "solar-ops-workbench",
   "private": true,
-  "version": "1.0.0",
+  "version": "1.0.1",
   "type": "module",
   "description": "多平台光伏电站监控与运维工作台（Windows 桌面端 / Android APK / iOS 免签 PWA）",
   "scripts": {
@@ -14,8 +14,6 @@
     "@tauri-apps/api": "^2.2.0",
     "@tauri-apps/plugin-dialog": "^2.2.0",
     "@tauri-apps/plugin-opener": "^2.2.5",
-    "@tauri-apps/plugin-process": "^2.2.0",
-    "@tauri-apps/plugin-updater": "^2.5.0",
     "lucide-react": "^0.475.0",
     "react": "^19.0.0",
     "react-dom": "^19.0.0",

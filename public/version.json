@@ -1,0 +1,7 @@
+{
+  "version": "1.0.1",
+  "notes": "v1.0.1：新增三端应用内一键检查更新与原生安装（Windows .exe / Android FileProvider APK / iOS PWA 缓存刷新），持久化 Android 签名密钥支持后续直接覆盖升级，全面升级 Node 24 CI/CD。",
+  "release_url": "https://github.com/kxsswd/Solar-Ops-Workbench/releases/latest",
+  "windows_exe": "",
+  "android_apk": ""
+}

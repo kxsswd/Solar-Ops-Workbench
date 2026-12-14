@@ -1,7 +1,10 @@
 use chrono::{DateTime, Local};
 use serde::{Deserialize, Serialize};
 use sha1::{Digest, Sha1};
+use std::io::Write;
 use std::path::Path;
+use tauri::{Emitter, Manager};
+use tauri_plugin_opener::OpenerExt;
 use walkdir::WalkDir;
 
 #[derive(Debug, Deserialize)]
@@ -35,6 +38,23 @@ pub struct ScanResult {
     pub total_files: usize,
     pub matched_files: usize,
     pub files: Vec<LocalDocFile>,
+}
+
+#[derive(Serialize)]
+struct UpdateCheckResult {
+    version: String,
+    current_version: String,
+    notes: String,
+    release_url: String,
+    windows_exe: String,
+    android_apk: String,
+}
+
+#[derive(Serialize, Clone)]
+struct DownloadProgressPayload {
+    downloaded: u64,
+    total: u64,
+    percent: u8,
 }
 
 fn extract_zd_code(segment: &str) -> Option<String> {
@@ -141,7 +161,6 @@ fn scan_docs_folder(root_path: String, stations: Vec<StationHint>) -> Result<Sca
         let mut sid: Option<String> = None;
         let mut match_type = String::new();
 
-        // 1. Exact ZD-xxx folder prefix match (compatible with existing 资料库 structure)
         for seg in &parts[..parts.len().saturating_sub(1)] {
             if let Some(found) = extract_zd_code(seg) {
                 sid = Some(found);
@@ -150,7 +169,6 @@ fn scan_docs_folder(root_path: String, stations: Vec<StationHint>) -> Result<Sca
             }
         }
 
-        // 2. Fallback: fuzzy match station short/full name against path segments
         if sid.is_none() {
             let dir_joined = parts[..parts.len().saturating_sub(1)].join("/");
             for st in &stations {
@@ -174,7 +192,6 @@ fn scan_docs_folder(root_path: String, stations: Vec<StationHint>) -> Result<Sca
             None => continue,
         };
 
-        // Match D01-D28 category code
         let mut code: Option<String> = None;
         for seg in &parts[..parts.len().saturating_sub(1)] {
             if let Some(found) = extract_doc_code(seg) {
@@ -265,21 +282,193 @@ fn reveal_in_explorer(path: String) -> Result<(), String> {
     }
 }
 
-#[cfg_attr(mobile, tauri::mobile_entry_point)]
-pub fn run() {
-    let mut builder = tauri::Builder::default()
-        .plugin(tauri_plugin_dialog::init())
-        .plugin(tauri_plugin_opener::init());
+#[tauri::command]
+async fn check_app_update(repo: String, fallback_version_url: String) -> Result<UpdateCheckResult, String> {
+    let client = reqwest::Client::builder()
+        .user_agent(format!("SolarOpsWorkbench/{}", env!("CARGO_PKG_VERSION")))
+        .build()
+        .map_err(|e| e.to_string())?;
 
-    #[cfg(not(any(target_os = "android", target_os = "ios")))]
-    {
-        builder = builder
-            .plugin(tauri_plugin_process::init())
-            .plugin(tauri_plugin_updater::Builder::new().build());
+    let api_url = format!("https://api.github.com/repos/{}/releases/latest", repo.trim());
+    if let Ok(resp) = client.get(&api_url).send().await {
+        if resp.status().is_success() {
+            if let Ok(rel) = resp.json::<serde_json::Value>().await {
+                let tag = rel["tag_name"].as_str().unwrap_or("").trim_start_matches('v').to_string();
+                if !tag.is_empty() {
+                    let mut windows_exe = String::new();
+                    let mut android_apk = String::new();
+                    if let Some(assets) = rel["assets"].as_array() {
+                        for a in assets {
+                            let name = a["name"].as_str().unwrap_or("").to_lowercase();
+                            let url = a["browser_download_url"].as_str().unwrap_or("").to_string();
+                            if name.ends_with(".exe") && windows_exe.is_empty() {
+                                windows_exe = url;
+                            } else if name.ends_with(".apk") && android_apk.is_empty() {
+                                android_apk = url;
+                            }
+                        }
+                    }
+                    return Ok(UpdateCheckResult {
+                        version: tag,
+                        current_version: env!("CARGO_PKG_VERSION").to_string(),
+                        notes: rel["body"].as_str().unwrap_or("").to_string(),
+                        release_url: rel["html_url"].as_str().unwrap_or("").to_string(),
+                        windows_exe,
+                        android_apk,
+                    });
+                }
+            }
+        }
     }
 
-    builder
-        .invoke_handler(tauri::generate_handler![scan_docs_folder, reveal_in_explorer])
+    let resp = client
+        .get(fallback_version_url.trim())
+        .send()
+        .await
+        .map_err(|e| format!("无法连接更新源: {e}"))?;
+    let val: serde_json::Value = resp.json().await.map_err(|e| format!("解析版本清单失败: {e}"))?;
+    Ok(UpdateCheckResult {
+        version: val["version"].as_str().unwrap_or(env!("CARGO_PKG_VERSION")).trim_start_matches('v').to_string(),
+        current_version: env!("CARGO_PKG_VERSION").to_string(),
+        notes: val["notes"].as_str().unwrap_or("").to_string(),
+        release_url: val["release_url"].as_str().unwrap_or("").to_string(),
+        windows_exe: val["windows_exe"].as_str().unwrap_or("").to_string(),
+        android_apk: val["android_apk"].as_str().unwrap_or("").to_string(),
+    })
+}
+
+#[tauri::command]
+async fn download_and_run_windows_installer(
+    app: tauri::AppHandle,
+    url: String,
+    version: String,
+) -> Result<String, String> {
+    let client = reqwest::Client::builder()
+        .user_agent(format!("SolarOpsWorkbench/{}", env!("CARGO_PKG_VERSION")))
+        .build()
+        .map_err(|e| e.to_string())?;
+    let mut resp = client.get(&url).send().await.map_err(|e| format!("下载安装包失败: {e}"))?;
+    if !resp.status().is_success() {
+        return Err(format!("下载返回异常状态码: {}", resp.status()));
+    }
+    let total = resp.content_length().unwrap_or(0);
+    let safe_ver: String = version.chars().filter(|c| c.is_ascii_alphanumeric() || *c == '.' || *c == '-').collect();
+    let dest = std::env::temp_dir().join(format!("SolarOpsWorkbench-Setup-{safe_ver}.exe"));
+    let mut file = std::fs::File::create(&dest).map_err(|e| format!("无法写入临时文件: {e}"))?;
+    let mut downloaded: u64 = 0;
+    let mut last_pct: u8 = 0;
+
+    while let Some(chunk) = resp.chunk().await.map_err(|e| format!("读取下载流失败: {e}"))? {
+        file.write_all(&chunk).map_err(|e| format!("写入安装包失败: {e}"))?;
+        downloaded += chunk.len() as u64;
+        let pct = if total > 0 { ((downloaded.saturating_mul(100)) / total).min(100) as u8 } else { 0 };
+        if pct != last_pct {
+            last_pct = pct;
+            let _ = app.emit("update-download-progress", DownloadProgressPayload { downloaded, total, percent: pct });
+        }
+    }
+    file.flush().map_err(|e| e.to_string())?;
+    drop(file);
+    let _ = app.emit("update-download-progress", DownloadProgressPayload { downloaded, total: total.max(downloaded), percent: 100 });
+
+    #[cfg(target_os = "windows")]
+    {
+        let launched = std::process::Command::new(&dest).spawn().is_ok()
+            || std::process::Command::new("cmd")
+                .args(["/C", "start", "", &dest.to_string_lossy()])
+                .spawn()
+                .is_ok();
+        if !launched {
+            return Err(format!("无法启动安装程序，请手动运行: {}", dest.to_string_lossy()));
+        }
+        app.exit(0);
+    }
+
+    Ok(dest.to_string_lossy().into_owned())
+}
+
+#[tauri::command]
+async fn download_android_apk_in_app(
+    app: tauri::AppHandle,
+    url: String,
+    version: String,
+) -> Result<String, String> {
+    let client = reqwest::Client::builder()
+        .user_agent(format!("SolarOpsWorkbench/{}", env!("CARGO_PKG_VERSION")))
+        .build()
+        .map_err(|e| e.to_string())?;
+    let mut resp = client.get(&url).send().await.map_err(|e| format!("下载 APK 失败: {e}"))?;
+    if !resp.status().is_success() {
+        return Err(format!("下载返回异常状态码: {}", resp.status()));
+    }
+    let total = resp.content_length().unwrap_or(0);
+    let safe_ver: String = version.chars().filter(|c| c.is_ascii_alphanumeric() || *c == '.' || *c == '-').collect();
+    let filename = format!("SolarOpsWorkbench-v{safe_ver}.apk");
+
+    let mut candidates: Vec<std::path::PathBuf> = Vec::new();
+    if let Ok(cache) = app.path().app_cache_dir() {
+        candidates.push(cache.join("updates").join(&filename));
+        candidates.push(cache.join(&filename));
+    }
+    if let Ok(data) = app.path().app_data_dir() {
+        candidates.push(data.join("updates").join(&filename));
+    }
+    if let Ok(dl) = app.path().download_dir() {
+        candidates.push(dl.join(&filename));
+    }
+    candidates.push(std::env::temp_dir().join(&filename));
+
+    let mut dest_and_file: Option<(std::path::PathBuf, std::fs::File)> = None;
+    let mut last_err = String::new();
+    for cand in candidates {
+        if let Some(parent) = cand.parent() {
+            let _ = std::fs::create_dir_all(parent);
+        }
+        match std::fs::File::create(&cand) {
+            Ok(f) => { dest_and_file = Some((cand, f)); break; }
+            Err(e) => { last_err = e.to_string(); }
+        }
+    }
+    let (dest, mut file) = dest_and_file.ok_or_else(|| format!("无法创建本地 APK 文件: {last_err}"))?;
+
+    let mut downloaded: u64 = 0;
+    let mut last_pct: u8 = 0;
+    while let Some(chunk) = resp.chunk().await.map_err(|e| format!("读取 APK 数据流失败: {e}"))? {
+        file.write_all(&chunk).map_err(|e| format!("写入 APK 失败: {e}"))?;
+        downloaded += chunk.len() as u64;
+        let pct = if total > 0 { ((downloaded.saturating_mul(100)) / total).min(100) as u8 } else { 0 };
+        if pct != last_pct {
+            last_pct = pct;
+            let _ = app.emit("update-download-progress", DownloadProgressPayload { downloaded, total, percent: pct });
+        }
+    }
+    file.flush().map_err(|e| e.to_string())?;
+    drop(file);
+    let _ = app.emit("update-download-progress", DownloadProgressPayload { downloaded, total: total.max(downloaded), percent: 100 });
+
+    Ok(dest.to_string_lossy().into_owned())
+}
+
+#[tauri::command]
+fn open_external_url(app: tauri::AppHandle, url: String) -> Result<(), String> {
+    app.opener()
+        .open_url(&url, None::<&str>)
+        .map_err(|e| format!("无法打开链接: {e}"))
+}
+
+#[cfg_attr(mobile, tauri::mobile_entry_point)]
+pub fn run() {
+    tauri::Builder::default()
+        .plugin(tauri_plugin_dialog::init())
+        .plugin(tauri_plugin_opener::init())
+        .invoke_handler(tauri::generate_handler![
+            scan_docs_folder,
+            reveal_in_explorer,
+            check_app_update,
+            download_and_run_windows_installer,
+            download_android_apk_in_app,
+            open_external_url
+        ])
         .run(tauri::generate_context!())
         .expect("error while running solar ops workbench");
 }
