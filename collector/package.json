@@ -1,0 +1,17 @@
+{
+  "name": "solar-ops-collector",
+  "version": "1.0.0",
+  "private": true,
+  "type": "module",
+  "description": "多平台光伏电站 Playwright 采集器 + AES-256-GCM 加密发布 + 本地/服务器 API 桥接",
+  "scripts": {
+    "collect": "node refresh.mjs",
+    "encrypt": "node encrypt-publish.mjs",
+    "bridge": "node local-bridge.mjs"
+  },
+  "dependencies": {
+    "jimp": "^0.22.12",
+    "playwright-core": "^1.50.0",
+    "tesseract.js": "^5.1.1"
+  }
+}
