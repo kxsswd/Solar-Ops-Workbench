@@ -24,6 +24,11 @@ import {
   UpdateCheckResult,
 } from "../services/updaterService";
 import { AppSettings, PlatformCredential, RuntimePlatform } from "../types/solar";
+import {
+  downloadPasswordBookTemplate,
+  exportPasswordBookExcel,
+  parsePasswordBookFile,
+} from "../utils/passwordBook";
 import { loadCachedRawLive, saveCachedRawLive } from "../utils/storage";
 
 interface Props {
@@ -92,6 +97,21 @@ export const SettingsModal: React.FC<Props> = ({
     onSaveCredentials(formCreds);
     onNotify("账号与本地配置已保存（100% 仅存本机，不上传 GitHub）");
     onClose();
+  };
+
+  const handleImportPasswordBook = async (e: React.ChangeEvent<HTMLInputElement>) => {
+    const file = e.target.files?.[0];
+    e.target.value = "";
+    if (!file) return;
+    try {
+      const { credentials: imported, matchedCount } = await parsePasswordBookFile(file);
+      const merged = { ...formCreds, ...imported };
+      setFormCreds(merged);
+      onSaveCredentials(merged);
+      onNotify(`密码本导入成功：已自动匹配并保存 ${matchedCount} 个平台账号密码至本机`);
+    } catch (err: any) {
+      onNotify(err?.message || "密码本导入失败，请确认使用标准模板填写", true);
+    }
   };
 
   const handleExportSnapshot = () => {
@@ -204,6 +224,42 @@ export const SettingsModal: React.FC<Props> = ({
                 在这里填入各光伏平台账号密码并点击右下角「保存到本机」后，回到运行巡检页点击
                 <strong>{runtimePlatform === "windows" ? "「一键本地直采」" : "「手机一键直采」或「内置浏览器直采」"}</strong>
                 即可由软件直接拉取数据，无需配置任何 GitHub Secret。
+              </div>
+
+              {/* 密码本模板与批量导入/导出 */}
+              <div className="flex flex-wrap items-center gap-2 bg-slate-50 border border-slate-200/80 rounded-xl p-3">
+                <button
+                  type="button"
+                  onClick={() => {
+                    downloadPasswordBookTemplate();
+                    onNotify("已下载《光伏平台密码本模板.xlsx》，填好后点击「导入密码本」即可一键批量导入");
+                  }}
+                  className="px-3 py-1.5 rounded-lg bg-white hover:bg-teal-50 border border-slate-200 text-slate-700 text-xs font-medium inline-flex items-center gap-1.5 transition"
+                >
+                  <Download className="w-3.5 h-3.5 text-teal-700" />
+                  下载密码本模板 (.xlsx)
+                </button>
+                <label className="px-3 py-1.5 rounded-lg bg-teal-700 hover:bg-teal-800 text-white text-xs font-semibold inline-flex items-center gap-1.5 cursor-pointer transition">
+                  <Upload className="w-3.5 h-3.5" />
+                  导入密码本 (.xlsx / .json)
+                  <input
+                    type="file"
+                    accept=".xlsx,.xls,.json"
+                    onChange={handleImportPasswordBook}
+                    className="hidden"
+                  />
+                </label>
+                <button
+                  type="button"
+                  onClick={() => {
+                    exportPasswordBookExcel(formCreds);
+                    onNotify("已导出当前本机密码本 Excel 备份（请妥善离线保管，切勿上传公开仓库）");
+                  }}
+                  className="px-3 py-1.5 rounded-lg bg-white hover:bg-slate-100 border border-slate-200 text-slate-600 text-xs font-medium inline-flex items-center gap-1.5 transition"
+                >
+                  <Download className="w-3.5 h-3.5" />
+                  导出当前密码本
+                </button>
               </div>
 
               <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">

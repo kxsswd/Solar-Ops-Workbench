@@ -1,6 +1,6 @@
 import { RuntimePlatform } from "../types/solar";
 
-export const APP_VERSION = "2.0.0";
+export const APP_VERSION = "1.0.3";
 export const DEFAULT_UPDATE_REPO = "kxsswd/Solar-Ops-Workbench";
 
 export interface UpdateCheckResult {

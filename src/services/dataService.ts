@@ -332,13 +332,53 @@ export async function ensureWindowsEmbeddedCollector(): Promise<{ ok: boolean; u
   }
 }
 
+
+export async function bridgeHttpJson<T = any>(
+  method: "GET" | "POST",
+  url: string,
+  body?: unknown,
+  token?: string
+): Promise<{ ok: boolean; status: number; data: T }> {
+  const isTauri = typeof window !== "undefined" && Boolean((window as any).__TAURI_INTERNALS__);
+  if (isTauri) {
+    const { invoke } = await import("@tauri-apps/api/core");
+    const res = await invoke<{ status: number; ok: boolean; body: string }>("bridge_http", {
+      method,
+      url,
+      body: body !== undefined ? JSON.stringify(body) : null,
+      token: token || null,
+    });
+    let parsed: any = null;
+    try {
+      parsed = res.body ? JSON.parse(res.body) : {};
+    } catch {
+      parsed = { raw: res.body };
+    }
+    return { ok: res.ok, status: res.status, data: parsed as T };
+  }
+
+  const headers: Record<string, string> = { "Content-Type": "application/json" };
+  if (token) headers["X-Solar-Token"] = token;
+  const res = await fetch(url, {
+    method,
+    headers,
+    body: body !== undefined ? JSON.stringify(body) : undefined,
+    cache: "no-store",
+  });
+  let parsed: any = null;
+  try {
+    parsed = await res.json();
+  } catch {
+    parsed = {};
+  }
+  return { ok: res.ok, status: res.status, data: parsed as T };
+}
+
 export async function fetchBridgeHealth(baseUrl: string, token?: string): Promise<BridgeHealthInfo> {
   const clean = baseUrl.trim().replace(/\/+$/, "");
-  const headers: Record<string, string> = {};
-  if (token) headers["X-Solar-Token"] = token;
-  const res = await fetch(`${clean}/api/health`, { headers, cache: "no-store" });
+  const res = await bridgeHttpJson<BridgeHealthInfo>("GET", `${clean}/api/health`, undefined, token);
   if (!res.ok) throw new Error(`采集引擎未就绪 (HTTP ${res.status})`);
-  return (await res.json()) as BridgeHealthInfo;
+  return res.data;
 }
 
 export async function loadWorkbenchData(
@@ -350,11 +390,9 @@ export async function loadWorkbenchData(
   // 1. 自建服务器或局域网共享地址模式
   if (settings.mode === "custom-server" && settings.serverApiUrl.trim()) {
     const base = settings.serverApiUrl.trim().replace(/\/+$/, "");
-    const headers: Record<string, string> = {};
-    if (settings.serverApiToken) headers["X-Solar-Token"] = settings.serverApiToken;
-    const res = await fetch(`${base}/api/snapshot`, { headers, cache: "no-store" });
+    const res = await bridgeHttpJson<any>("GET", `${base}/api/snapshot`, undefined, settings.serverApiToken);
     if (!res.ok) throw new Error(`局域网/服务器数据拉取失败 (HTTP ${res.status})`);
-    const raw = await res.json();
+    const raw = res.data;
     saveCachedRawLive(raw);
     const merged = raw.stations && raw.docsMeta ? (raw as WorkbenchSnapshot) : mergeRawSnapshotWithLedger(raw, ledger, "局域网 / 自建服务器同步");
     saveCachedSnapshot(merged);
@@ -366,9 +404,9 @@ export async function loadWorkbenchData(
     try {
       await ensureWindowsEmbeddedCollector();
       const base = (settings.localBridgeUrl || "http://127.0.0.1:8787").trim().replace(/\/+$/, "");
-      const res = await fetch(`${base}/api/snapshot`, { cache: "no-store" });
+      const res = await bridgeHttpJson<any>("GET", `${base}/api/snapshot`);
       if (res.ok) {
-        const raw = await res.json();
+        const raw = res.data;
         saveCachedRawLive(raw);
         const merged = mergeRawSnapshotWithLedger(raw, ledger, "Windows 本机内置直采");
         saveCachedSnapshot(merged);
@@ -421,7 +459,6 @@ export async function runWindowsEmbeddedCollection(
   if (!status.ok) throw new Error(status.message || "内置采集引擎未能启动");
 
   const base = (settings.localBridgeUrl || status.url || "http://127.0.0.1:8787").trim().replace(/\/+$/, "");
-  const headers: Record<string, string> = { "Content-Type": "application/json" };
 
   const activeCreds: Record<string, { username: string; password: string }> = {};
   for (const [pid, c] of Object.entries(creds)) {
@@ -430,22 +467,15 @@ export async function runWindowsEmbeddedCollection(
     }
   }
   if (Object.keys(activeCreds).length === 0) {
-    throw new Error("请先在左下角「账号与设置」中输入至少一个光伏平台的账号和密码");
+    throw new Error("请先在左下角「账号与设置」中输入或导入光伏平台账号和密码");
   }
 
   onProgress?.("正在同步本机账号至本地采集引擎…");
-  await fetch(`${base}/api/credentials/sync`, {
-    method: "POST",
-    headers,
-    body: JSON.stringify({ platforms: activeCreds }),
-  });
+  const syncRes = await bridgeHttpJson("POST", `${base}/api/credentials/sync`, { platforms: activeCreds });
+  if (!syncRes.ok) throw new Error(`同步本机账号失败 (HTTP ${syncRes.status})`);
 
   onProgress?.("正在使用本机网络并发直采各光伏平台…");
-  const startRes = await fetch(`${base}/api/refresh`, {
-    method: "POST",
-    headers,
-    body: JSON.stringify({}),
-  });
+  const startRes = await bridgeHttpJson("POST", `${base}/api/refresh`, {});
   if (!startRes.ok) throw new Error(`启动采集失败 (HTTP ${startRes.status})`);
 
   // 轮询直到本轮采集完成（最长 180 秒）
@@ -464,9 +494,9 @@ export async function runWindowsEmbeddedCollection(
     }
   }
 
-  const snapRes = await fetch(`${base}/api/snapshot`, { cache: "no-store" });
+  const snapRes = await bridgeHttpJson<any>("GET", `${base}/api/snapshot`);
   if (!snapRes.ok) throw new Error("本轮采集未生成有效快照，请检查账号密码或平台报错明细");
-  const raw = await snapRes.json();
+  const raw = snapRes.data;
   saveCachedRawLive(raw);
 
   const ledger = loadCachedLedger();

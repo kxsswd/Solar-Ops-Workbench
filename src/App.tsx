@@ -20,6 +20,7 @@ import { StationDrawer } from "./components/StationDrawer";
 import { PV_PLATFORMS } from "./data/platforms";
 import { buildAndroidExtractorJs } from "./services/androidExtractors";
 import {
+  bridgeHttpJson,
   ensureWindowsEmbeddedCollector,
   loadWorkbenchData,
   mergeRawSnapshotWithLedger,
@@ -187,11 +188,7 @@ export default function App() {
       for (const [pid, c] of Object.entries(credentials)) {
         if (c.username || c.password) activeCreds[pid] = { username: c.username, password: c.password };
       }
-      await fetch(`${base}/api/credentials/sync`, {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ platforms: activeCreds }),
-      });
+      await bridgeHttpJson("POST", `${base}/api/credentials/sync`, { platforms: activeCreds });
       setCaptchaTarget({ id: platformId, name: platformName });
     } catch (e: any) {
       notify(e?.message || "内置采集引擎未能启动", true);

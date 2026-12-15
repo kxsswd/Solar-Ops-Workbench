@@ -1,5 +1,6 @@
 import React, { useEffect, useState } from "react";
 import { KeyRound, Loader2, RefreshCw, X } from "lucide-react";
+import { bridgeHttpJson } from "../services/dataService";
 
 interface Props {
   open: boolean;
@@ -36,12 +37,8 @@ export const CaptchaModal: React.FC<Props> = ({
     setCode("");
     setState({ status: "loading", message: "正在打开平台并截取图形验证码…" });
     try {
-      const res = await fetch(`${base}/api/captcha/start`, {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ platform: platformId }),
-      });
-      const data = await res.json();
+      const res = await bridgeHttpJson<any>("POST", `${base}/api/captcha/start`, { platform: platformId });
+      const data = res.data;
       if (!res.ok || !data.ok) {
         setState({ status: "error", message: data.error || "启动验证码会话失败" });
       }
@@ -55,9 +52,9 @@ export const CaptchaModal: React.FC<Props> = ({
     startSession();
     const timer = window.setInterval(async () => {
       try {
-        const res = await fetch(`${base}/api/captcha/state`, { cache: "no-store" });
+        const res = await bridgeHttpJson<CaptchaState>("GET", `${base}/api/captcha/state`);
         if (!res.ok) return;
-        const st = (await res.json()) as CaptchaState;
+        const st = res.data;
         setState(st);
         if (st.status === "done") {
           window.clearInterval(timer);
@@ -77,11 +74,7 @@ export const CaptchaModal: React.FC<Props> = ({
     if (!code.trim() || !state.id) return;
     setSubmitting(true);
     try {
-      await fetch(`${base}/api/captcha/answer`, {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ id: state.id, code: code.trim() }),
-      });
+      await bridgeHttpJson("POST", `${base}/api/captcha/answer`, { id: state.id, code: code.trim() });
       setCode("");
       setState((prev) => ({ ...prev, status: "verifying", message: "已提交验证码，正在登录并抓取数据…" }));
     } finally {

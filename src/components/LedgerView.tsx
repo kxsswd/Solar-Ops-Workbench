@@ -1,9 +1,7 @@
 import React, { useMemo, useRef, useState } from "react";
-import { CloudUpload, Download, FileSpreadsheet, Search, Upload } from "lucide-react";
+import { Download, FileSpreadsheet, Search, Upload } from "lucide-react";
 import { AppSettings, LedgerBundle, StationRow } from "../types/solar";
 import { downloadLedgerTemplate, parseLedgerExcel } from "../utils/excelParser";
-import { encryptJson } from "../utils/crypto";
-import { downloadEncryptedJsonFile, pushEncryptedToGitHub } from "../utils/githubSync";
 import { StatusBadge } from "./StatusBadge";
 
 interface Props {
@@ -19,14 +17,11 @@ interface Props {
 export const LedgerView: React.FC<Props> = ({
   stations,
   ledger,
-  settings,
-  isDesktop,
   onLedgerImported,
   onSelectStation,
   onNotify,
 }) => {
   const [query, setQuery] = useState("");
-  const [syncing, setSyncing] = useState(false);
   const fileRef = useRef<HTMLInputElement>(null);
 
   const filtered = useMemo(() => {
@@ -54,38 +49,34 @@ export const LedgerView: React.FC<Props> = ({
     }
   };
 
-  const handlePushToGitHub = async () => {
-    if (!ledger) {
-      onNotify("请先导入一次电站台账 Excel 后再同步", true);
-      return;
-    }
-    setSyncing(true);
-    try {
-      await pushEncryptedToGitHub(
-        settings,
-        "stations.enc.json",
-        ledger,
-        `chore(ledger): sync encrypted station ledger (${ledger.stations.length} stations)`
-      );
-      onNotify("台账已 AES-256-GCM 加密推送到 GitHub data 分支，iOS 与 Android 刷新即可生效。");
-    } catch (err: any) {
-      onNotify(err?.message || "推送失败", true);
-    } finally {
-      setSyncing(false);
-    }
-  };
-
-  const handleExportEncrypted = async () => {
+  const handleExportLocalJson = () => {
     if (!ledger) {
       onNotify("当前无已导入的台账数据", true);
       return;
     }
+    const blob = new Blob([JSON.stringify(ledger, null, 2)], { type: "application/json" });
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement("a");
+    a.href = url;
+    a.download = `solar-ledger-${new Date().toISOString().slice(0, 10)}.json`;
+    a.click();
+    URL.revokeObjectURL(url);
+    onNotify("已导出本地台账 JSON，可直接发给手机端离线导入");
+  };
+
+  const handleImportLocalJson = async (e: React.ChangeEvent<HTMLInputElement>) => {
+    const file = e.target.files?.[0];
+    e.target.value = "";
+    if (!file) return;
     try {
-      const env = await encryptJson(ledger, settings.encryptPassphrase);
-      downloadEncryptedJsonFile(env, "stations.enc.json");
-      onNotify("已导出加密文件 stations.enc.json，可直接上传到 GitHub 仓库 data 分支。");
+      const parsed = JSON.parse(await file.text()) as LedgerBundle;
+      if (!Array.isArray(parsed?.stations) || !parsed.stations.length) {
+        throw new Error("台账 JSON 格式无效");
+      }
+      onLedgerImported(parsed);
+      onNotify(`已成功导入 ${parsed.stations.length} 座电站台账`);
     } catch (err: any) {
-      onNotify(err?.message || "导出失败（请先在设置中配置加密口令）", true);
+      onNotify(err?.message || "导入台账 JSON 失败", true);
     }
   };
 
@@ -126,25 +117,18 @@ export const LedgerView: React.FC<Props> = ({
             <FileSpreadsheet className="w-3.5 h-3.5" />
             标准模板
           </button>
-          {isDesktop && (
-            <>
-              <button
-                onClick={handlePushToGitHub}
-                disabled={syncing}
-                className="min-h-[40px] px-3 py-2 rounded-xl bg-slate-900 hover:bg-slate-800 text-white text-xs font-medium inline-flex items-center gap-1.5 transition disabled:opacity-50"
-              >
-                <CloudUpload className="w-3.5 h-3.5" />
-                {syncing ? "加密同步中…" : "一键同步到手机端"}
-              </button>
-              <button
-                onClick={handleExportEncrypted}
-                className="min-h-[40px] px-3 py-2 rounded-xl border border-slate-200 hover:bg-slate-50 text-slate-700 text-xs font-medium inline-flex items-center gap-1.5 transition"
-              >
-                <Download className="w-3.5 h-3.5" />
-                导出加密 JSON
-              </button>
-            </>
-          )}
+          <button
+            onClick={handleExportLocalJson}
+            className="min-h-[40px] px-3 py-2 rounded-xl border border-slate-200 hover:bg-slate-50 text-slate-700 text-xs font-medium inline-flex items-center gap-1.5 transition"
+          >
+            <Download className="w-3.5 h-3.5" />
+            导出台账 JSON
+          </button>
+          <label className="min-h-[40px] px-3 py-2 rounded-xl border border-slate-200 hover:bg-slate-50 text-slate-700 text-xs font-medium inline-flex items-center gap-1.5 transition cursor-pointer">
+            <Upload className="w-3.5 h-3.5" />
+            导入台账 JSON
+            <input type="file" accept=".json" onChange={handleImportLocalJson} className="hidden" />
+          </label>
         </div>
       </div>
 

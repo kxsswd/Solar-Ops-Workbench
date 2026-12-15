@@ -347,6 +347,58 @@ async fn ensure_embedded_collector(app: AppHandle) -> Result<EmbeddedCollectorSt
     }
 }
 
+
+#[derive(Serialize)]
+struct BridgeHttpResponse {
+    status: u16,
+    ok: bool,
+    body: String,
+}
+
+#[tauri::command]
+async fn bridge_http(
+    method: String,
+    url: String,
+    body: Option<String>,
+    token: Option<String>,
+) -> Result<BridgeHttpResponse, String> {
+    let client = reqwest::Client::builder()
+        .timeout(std::time::Duration::from_secs(30))
+        .danger_accept_invalid_certs(true)
+        .build()
+        .map_err(|e| format!("创建本地请求客户端失败: {}", e))?;
+
+    let mut req = match method.to_uppercase().as_str() {
+        "POST" => client.post(&url),
+        "PUT" => client.put(&url),
+        "DELETE" => client.delete(&url),
+        _ => client.get(&url),
+    };
+
+    req = req.header("Content-Type", "application/json");
+    if let Some(tk) = token {
+        if !tk.trim().is_empty() {
+            req = req.header("X-Solar-Token", tk);
+        }
+    }
+    if let Some(b) = body {
+        req = req.body(b);
+    }
+
+    let resp = req
+        .send()
+        .await
+        .map_err(|e| format!("连接本地采集引擎失败 ({}): {}", url, e))?;
+    let status = resp.status().as_u16();
+    let ok = resp.status().is_success();
+    let text = resp.text().await.unwrap_or_default();
+    Ok(BridgeHttpResponse {
+        status,
+        ok,
+        body: text,
+    })
+}
+
 #[tauri::command]
 async fn native_direct_collect(
     creds_json: String,
@@ -578,6 +630,7 @@ pub fn run() {
             scan_docs_folder,
             reveal_in_explorer,
             ensure_embedded_collector,
+            bridge_http,
             native_direct_collect,
             check_app_update,
             download_and_run_windows_installer,
