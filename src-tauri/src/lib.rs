@@ -239,7 +239,7 @@ fn reveal_in_explorer(path: String) -> Result<(), String> {
 
 #[tauri::command]
 async fn ensure_embedded_collector(app: AppHandle) -> Result<EmbeddedCollectorStatus, String> {
-    let url = "http://127.0.0.1:8787".to_string();
+    let url = "http://127.0.0.1:18787".to_string();
     let health_url = format!("{}/api/health", url);
 
     let client = reqwest::Client::builder()
@@ -249,12 +249,15 @@ async fn ensure_embedded_collector(app: AppHandle) -> Result<EmbeddedCollectorSt
 
     if let Ok(resp) = client.get(&health_url).send().await {
         if resp.status().is_success() {
-            return Ok(EmbeddedCollectorStatus {
-                ok: true,
-                embedded: true,
-                url,
-                message: "本地内置采集引擎运行中".to_string(),
-            });
+            let txt = resp.text().await.unwrap_or_default();
+            if txt.contains("embedded-local-collector") {
+                return Ok(EmbeddedCollectorStatus {
+                    ok: true,
+                    embedded: true,
+                    url,
+                    message: "本地内置采集引擎运行中".to_string(),
+                });
+            }
         }
     }
 
@@ -302,7 +305,7 @@ async fn ensure_embedded_collector(app: AppHandle) -> Result<EmbeddedCollectorSt
         cmd.arg(&bridge_path)
             .current_dir(&work_cwd)
             .env("SOLAR_DATA_DIR", data_dir.to_string_lossy().to_string())
-            .env("PORT", "8787")
+            .env("PORT", "18787")
             .creation_flags(0x08000000); // CREATE_NO_WINDOW
 
         let child = cmd
@@ -321,7 +324,7 @@ async fn ensure_embedded_collector(app: AppHandle) -> Result<EmbeddedCollectorSt
         for _ in 0..20 {
             tokio::time::sleep(std::time::Duration::from_millis(300)).await;
             if let Ok(resp) = client.get(&health_url).send().await {
-                if resp.status().is_success() {
+                if resp.status().is_success() && resp.text().await.unwrap_or_default().contains("embedded-local-collector") {
                     return Ok(EmbeddedCollectorStatus {
                         ok: true,
                         embedded: true,
@@ -332,7 +335,7 @@ async fn ensure_embedded_collector(app: AppHandle) -> Result<EmbeddedCollectorSt
             }
         }
 
-        return Err("内置采集引擎启动超时，请检查防火墙是否拦截本机 8787 端口".to_string());
+        return Err("内置采集引擎启动超时，请检查防火墙是否拦截本机 18787 端口".to_string());
     }
 
     #[cfg(not(target_os = "windows"))]
