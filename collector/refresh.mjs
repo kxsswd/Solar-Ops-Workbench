@@ -507,8 +507,12 @@ async function collectIsolarcloud() {
     await page.getByText('电站', { exact: true }).first().click({ timeout: 8000 }).catch(() => {});
     await waitUntil(async () => {
       const t = await page.locator('body').innerText().catch(() => '');
-      return /正常\s*（\d+）/.test(t) || /异常\s*（\d+）/.test(t);
-    }, 8000);
+      const hasCount = /正常\s*（\d+）/.test(t) || /异常\s*（\d+）/.test(t);
+      const visRows = await page.locator('.el-table__body tbody tr, table tbody tr').evaluateAll((trs) =>
+        trs.filter((tr) => tr.offsetParent !== null && /(MWp|kWp|MW|kW|正常|故障|告警|离线)/.test(tr.innerText || '')).length
+      ).catch(() => 0);
+      return hasCount && visRows > 0;
+    }, 12000);
     const text = await page.locator('body').innerText();
     const lines = text.split('\n').map((s) => s.trim()).filter(Boolean);
     const old = snapshot.platforms.find((p) => p.id === 'isolarcloud') || { id: 'isolarcloud', name: '阳光云', short: '阳光云', stations: [], capacityKwp: 0, powerKw: 0, todayKwh: 0, warningCount: 0, normalCount: 0, offlineCount: 0, note: '' };
@@ -525,16 +529,44 @@ async function collectIsolarcloud() {
     let seedStations = Array.isArray(old.stations) ? old.stations : [];
     if (!seedStations.length) {
       const discovered = [];
-      for (let i = 0; i < lines.length; i += 1) {
-        const stWord = lines[i];
-        if (stWord === '正常' || stWord === '故障' || stWord === '告警' || stWord === '离线') {
-          const candName = lines[i - 2] || lines[i - 1] || '';
-          if (candName && candName.length >= 2 && !/^(正常|故障|告警|离线|电站名称|全部|状态)$/.test(candName) && !discovered.some((x) => x.name === candName)) {
-            discovered.push({ name: candName, status: 'normal', alarmCount: 0, capacityKwp: 0, powerKw: 0, todayKwh: 0 });
+      // 优先直接解析可见的电站表格行，避免冷启动时行序变化导致 0 站
+      const tableRows = await page.locator('.el-table__body tbody tr, table tbody tr').evaluateAll((trs) =>
+        trs
+          .filter((tr) => tr.offsetParent !== null)
+          .map((tr) => Array.from(tr.cells || []).map((td) => (td.innerText || '').replace(/\s+/g, ' ').trim()).filter(Boolean))
+      ).catch(() => []);
+      for (const cells of tableRows) {
+        const joined = cells.join(' ');
+        if (!/(MWp|kWp|MW|kW|正常|故障|告警|离线)/.test(joined)) continue;
+        if (/^日\s*一\s*二/.test(joined) || /^\d{6,}$/.test(joined.replace(/\s+/g, ''))) continue;
+        const candName = cells.find((c) => c.length >= 2 && !/^(正常|故障|告警|离线|待机|并网|已并网|--|\d+\.?\d*\s*(kW|MW|kWp|MWp|kWh|MWh|度|%)?)$/.test(c)) || '';
+        if (!candName || discovered.some((x) => x.name === candName)) continue;
+        const stStatus = /离线/.test(joined) ? 'offline' : /故障|告警|异常/.test(joined) ? 'warning' : 'normal';
+        const capM = joined.match(/([\d,.]+)\s*(MWp|kWp)/i);
+        const powM = joined.match(/([\d,.]+)\s*(MW|kW)(?!p|h)/i);
+        const kwhM = joined.match(/([\d,.]+)\s*(MWh|kWh|度)/i);
+        discovered.push({
+          name: candName,
+          status: stStatus,
+          alarmCount: 0,
+          capacityKwp: capM ? (num(capM[1]) || 0) * (/mwp/i.test(capM[2]) ? 1000 : 1) : 0,
+          powerKw: powM ? (num(powM[1]) || 0) * (/^mw$/i.test(powM[2]) ? 1000 : 1) : 0,
+          todayKwh: kwhM ? (num(kwhM[1]) || 0) * (/mwh/i.test(kwhM[2]) ? 1000 : 1) : 0,
+        });
+      }
+      if (!discovered.length) {
+        for (let i = 0; i < lines.length; i += 1) {
+          const stWord = lines[i];
+          if (stWord === '正常' || stWord === '故障' || stWord === '告警' || stWord === '离线') {
+            const candName = lines[i - 2] || lines[i - 1] || '';
+            if (candName && candName.length >= 2 && !/^(正常|故障|告警|离线|电站名称|全部|状态)$/.test(candName) && !discovered.some((x) => x.name === candName)) {
+              discovered.push({ name: candName, status: 'normal', alarmCount: 0, capacityKwp: 0, powerKw: 0, todayKwh: 0 });
+            }
           }
         }
       }
       seedStations = discovered;
+      console.log(`[isolar] cold-start discovered ${seedStations.length} stations`);
     }
     const stations = seedStations.map((station) => {
       const idx = lines.findIndex((line) => line === station.name || (line.startsWith(station.name) && line.length <= station.name.length + 2));
@@ -597,6 +629,31 @@ async function collectIsolarcloud() {
             updatedAt: nowIso,
           };
         });
+        // 若冷启动阶段电站页未解析出站点，但设备列表已抓到所属电站，则自动按电站聚合并补齐
+        if (devices.length) {
+          const byStation = new Map();
+          for (const d of devices) {
+            if (!d.stationName) continue;
+            if (!byStation.has(d.stationName)) byStation.set(d.stationName, []);
+            byStation.get(d.stationName).push(d);
+          }
+          for (const [sName, sDevs] of byStation.entries()) {
+            if (!stations.some((s) => s.name === sName)) {
+              const allOff = sDevs.every((d) => d.status === 'offline');
+              const anyWarn = sDevs.some((d) => d.status === 'warning' || d.status === 'offline');
+              stations.push({
+                name: sName,
+                status: allOff ? 'offline' : anyWarn ? 'warning' : 'normal',
+                alarmCount: 0,
+                capacityKwp: 0,
+                powerKw: Number(sDevs.reduce((acc, d) => acc + (Number(d.pAc) || 0), 0).toFixed(2)),
+                todayKwh: Number(sDevs.reduce((acc, d) => acc + (Number(d.todayKwh) || 0), 0).toFixed(2)),
+                devices: sDevs,
+                deviceUpdatedAt: nowIso,
+              });
+            }
+          }
+        }
         stations.forEach((station) => {
           const matched = devices.filter((d) => d.stationName === station.name);
           // 页面改版导致明细解析为空时保留上一轮设备清单，避免整站设备“凭空消失”。
@@ -703,10 +760,19 @@ async function collectGinlong() {
   const { ctx, page } = await newPage('ginlong');
   try {
     await page.goto('https://www.ginlongcloud.com/overview/plantStation', { waitUntil: 'domcontentloaded', timeout: 45000 });
+    const hasGinlongStationRows = async () => page.locator('tbody tr').evaluateAll((trs) =>
+      trs.some((tr) => {
+        if (tr.offsetParent === null) return false;
+        const t = (tr.innerText || '').replace(/\s+/g, ' ').trim();
+        if (/^日\s*一\s*二/.test(t) || /^\d{6,}$/.test(t.replace(/\s+/g, ''))) return false;
+        return /^(在线|离线|报警)/.test(t) || /(kW|MW|kWp|MWp)/.test(t);
+      })
+    ).catch(() => false);
+
     await waitUntil(async () => {
       if (page.url().includes('/login')) return await page.locator('input[placeholder*="用户名"]').isVisible().catch(() => false);
-      return (await page.locator('tbody tr').count()) > 0;
-    }, 11000);
+      return await hasGinlongStationRows();
+    }, 15000);
     if (page.url().includes('/login')) {
       await fillFirst(page, [
         'input[placeholder*="用户名"]',
@@ -721,23 +787,41 @@ async function collectGinlong() {
       ], credOf('ginlong', 'password'), '锦浪密码');
       await page.locator('.el-checkbox').last().click({ force: true }).catch(() => {});
       await page.locator('button:has-text("登录")').filter({ visible: true }).last().click();
-      await waitUntil(async () => !page.url().includes('/login') && (await page.locator('tbody tr').count()) > 0, 12000);
+      await waitUntil(async () => !page.url().includes('/login') && await hasGinlongStationRows(), 18000);
     }
     await ctx.storageState({ path: path.join(AUTH, 'ginlong.json') }).catch(() => {});
     const text = await page.locator('body').innerText();
     const old = snapshot.platforms.find((p) => p.id === 'ginlong') || { id: 'ginlong', name: '锦浪云', short: '锦浪', stations: [], capacityKwp: 0, powerKw: 0, todayKwh: 0 };
-    const rows = await page.locator('tbody tr').evaluateAll((trs) => trs.map((tr) => (tr.innerText || '').replace(/\s+/g, ' ').trim()).filter(Boolean));
-    let ginSeed = Array.isArray(old.stations) ? old.stations : [];
+    // 严格过滤掉隐藏的日期选择器日历行（日一二三四五六、293012345 等），仅保留真实可见的电站数据行
+    const rows = await page.locator('tbody tr').evaluateAll((trs) =>
+      trs
+        .filter((tr) => tr.offsetParent !== null)
+        .map((tr) => (tr.innerText || '').replace(/\s+/g, ' ').trim())
+        .filter((t) => t && !/^日\s*一\s*二/.test(t) && !/^\d{6,}$/.test(t.replace(/\s+/g, '')) && (/^(在线|离线|报警)/.test(t) || /(kW|MW|kWp|MWp)/.test(t)))
+    );
+    const deviceRecords = await fetchGinlongDevices(page).catch((error) => { console.log('ginlong devices', error.message); return []; });
+    const isGarbageName = (n) => !n || /^日一二三四五六$/.test(n.replace(/\s+/g, '')) || /^\d{5,}$/.test(n.replace(/\s+/g, ''));
+    let ginSeed = (Array.isArray(old.stations) ? old.stations : []).filter((s) => !isGarbageName(s.name));
     if (!ginSeed.length && rows.length) {
       ginSeed = rows.map((r) => {
         const status = r.startsWith('在线') ? 'normal' : r.startsWith('报警') ? 'warning' : 'offline';
         const parts = r.split(/\s+/);
-        const name = parts[1] || r.slice(0, 24);
+        const name = /^(在线|离线|报警)$/.test(parts[0]) ? (parts[1] || r.slice(0, 24)) : (parts[0] || r.slice(0, 24));
         const powerM = r.match(/([\d.]+)(k|M)W\s+([\d.]+)(k|M)Wp/);
         const powerKw = powerM ? (powerM[2] === 'M' ? Number(powerM[1]) * 1000 : Number(powerM[1])) : 0;
         const capKwp = powerM ? (powerM[4] === 'M' ? Number(powerM[3]) * 1000 : Number(powerM[3])) : 0;
         return { name, status, powerKw, capacityKwp: capKwp, todayKwh: 0, alarmCount: 0 };
-      });
+      }).filter((s) => !isGarbageName(s.name));
+    }
+    // 兜底：若设备接口返回了真实 stationName，补全 ginSeed 中缺失的电站
+    if (deviceRecords.length) {
+      const seenNames = new Set(ginSeed.map((s) => s.name));
+      for (const r of deviceRecords) {
+        const sn = String(r.stationName || '').trim();
+        if (!sn || isGarbageName(sn) || seenNames.has(sn)) continue;
+        seenNames.add(sn);
+        ginSeed.push({ name: sn, status: 'normal', powerKw: 0, capacityKwp: 0, todayKwh: 0, alarmCount: 0 });
+      }
     }
     const excluded = ginSeed.filter((station) => station.name.includes('马鞍一纺'));
     const stations = ginSeed
@@ -751,7 +835,6 @@ async function collectGinlong() {
       if (powerM) powerKw = powerM[2] === 'M' ? Number(powerM[1]) * 1000 : Number(powerM[1]);
       return { ...station, status, powerKw };
     });
-    const deviceRecords = await fetchGinlongDevices(page).catch((error) => { console.log('ginlong devices', error.message); return []; });
     for (const station of stations) {
       station.devices = deviceRecords.filter((r) => r.stationName === station.name).map((r) => ({
         name: r.name,
@@ -765,7 +848,19 @@ async function collectGinlong() {
         temp: null,
         updatedAt: r.dataTimestampStr || null,
       }));
-      if (station.devices.length) station.deviceUpdatedAt = station.devices[0].updatedAt;
+      if (station.devices.length) {
+        station.deviceUpdatedAt = station.devices[0].updatedAt;
+        if (!station.powerKw) {
+          station.powerKw = Number(station.devices.reduce((acc, d) => acc + (Number(d.pAc) || 0), 0).toFixed(2));
+        }
+        if (!station.todayKwh) {
+          station.todayKwh = Number(station.devices.reduce((acc, d) => acc + (Number(d.todayKwh) || 0), 0).toFixed(2));
+        }
+        const allOff = station.devices.every((d) => d.status === 'offline');
+        const anyWarn = station.devices.some((d) => d.status === 'warning');
+        if (allOff) station.status = 'offline';
+        else if (anyWarn) station.status = 'warning';
+      }
     }
     const sum = (key) => excluded.reduce((total, station) => total + (Number(station[key]) || 0), 0);
     const alarm = num(firstMatch(text, /报警\((\d+)\)/)) ?? 0;
@@ -886,6 +981,9 @@ async function collectGoodwe() {
           if ([...found.values()].some((s) => matchName(s.name, name))) continue;
           const item = all.find((x) => matchName(x.name, name));
           if (item) found.set(String(item.id), item);
+        }
+        if (!found.size && !CREDS?.goodwe?.stationFilter && all.length) {
+          for (const item of all) found.set(String(item.id), item);
         }
       }
       return [...found.values()];
@@ -1286,22 +1384,39 @@ const wePromise = (async () => {
   }
 })();
 
+function withPlatformTimeout(promise, ms, label) {
+  let timer;
+  return Promise.race([
+    promise,
+    new Promise((_, reject) => {
+      timer = setTimeout(() => reject(new Error(`${label} 采集超时（>${Math.round(ms / 1000)}s），请检查网络或平台登录状态`)), ms);
+    }),
+  ]).finally(() => clearTimeout(timer));
+}
+
 await Promise.allSettled(jobs.map(async ([id, fn]) => {
   const t = Date.now();
+  const attemptTimeout = id === 'hopewind' ? 95000 : 70000;
   try {
     let value;
     try {
-      value = await fn();
+      value = await withPlatformTimeout(fn(), attemptTimeout, id);
     } catch (firstError) {
-      console.log(`[refresh] ${id} first attempt failed: ${String(firstError?.message || firstError).split('\n')[0]}; retrying once`);
-      await new Promise((resolve) => setTimeout(resolve, 2500));
-      value = await fn();
+      const firstMsg = String(firstError?.message || firstError);
+      if (/账号或密码错误|密码错误|账号不存在|未配置/.test(firstMsg)) throw firstError;
+      console.log(`[refresh] ${id} first attempt failed: ${firstMsg.split('\n')[0]}; retrying once`);
+      await new Promise((resolve) => setTimeout(resolve, 2000));
+      value = await withPlatformTimeout(fn(), attemptTimeout, id);
     }
     timings[id] = Date.now() - t;
     if (value) {
       const index = snapshot.platforms.findIndex((p) => p.id === id);
       if (index >= 0) snapshot.platforms[index] = { ...snapshot.platforms[index], ...value, fetchStatus: 'live' };
       else snapshot.platforms.push({ id, ...value, fetchStatus: 'live' });
+      // 本轮成功则清除该平台旧失败记录
+      const fIdx = failures.findIndex((f) => f.id === id);
+      if (fIdx >= 0) failures.splice(fIdx, 1);
+      snapshot.meta.failures = [...failures];
       snapshot.meta.generatedAt = nowIso;
       snapshot.meta.date = today;
       await writeJsonAtomic(SNAPSHOT, snapshot);
@@ -1313,6 +1428,10 @@ await Promise.allSettled(jobs.map(async ([id, fn]) => {
     failures.push({ id, error: msg, stage: classifyFailure(msg), durationMs: timings[id] });
     const old = snapshot.platforms.find((p) => p.id === id);
     if (old && old.fetchStatus !== 'error') old.fetchStatus = 'live';
+    snapshot.meta.failures = [...failures];
+    snapshot.meta.generatedAt = nowIso;
+    snapshot.meta.date = today;
+    await writeJsonAtomic(SNAPSHOT, snapshot).catch(() => {});
     console.log(`[refresh] ${id} failed in ${timings[id]}ms: ${msg}`);
   }
 }));
