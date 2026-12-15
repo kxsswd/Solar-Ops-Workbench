@@ -23,29 +23,36 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 12
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v6
         with:
           fetch-depth: 0
+
       - name: Check Required Secrets
         id: check
         shell: bash
+        env:
+          SOLAR_CREDENTIALS_JSON: ${{ secrets.SOLAR_CREDENTIALS_JSON }}
+          SOLAR_ENCRYPT_PASSPHRASE: ${{ secrets.SOLAR_ENCRYPT_PASSPHRASE }}
         run: |
-          if [[ -z "${{ secrets.SOLAR_CREDENTIALS_JSON }}" || -z "${{ secrets.SOLAR_ENCRYPT_PASSPHRASE }}" ]]; then
+          if [[ -z "$SOLAR_CREDENTIALS_JSON" || -z "$SOLAR_ENCRYPT_PASSPHRASE" ]]; then
             echo "ready=false" >> "$GITHUB_OUTPUT"
             echo "未配置 SOLAR_CREDENTIALS_JSON 或 SOLAR_ENCRYPT_PASSPHRASE，跳过云端采集。"
           else
             echo "ready=true" >> "$GITHUB_OUTPUT"
           fi
-      - uses: actions/setup-node@v4
+
+      - uses: actions/setup-node@v6
         if: steps.check.outputs.ready == 'true'
         with:
-          node-version: 22
+          node-version: 24
+
       - name: Install Collector Dependencies & Chromium
         if: steps.check.outputs.ready == 'true'
         working-directory: collector
         run: |
           npm install
           npx playwright-core install chromium
+
       - name: Run Multi-Platform Collector
         if: steps.check.outputs.ready == 'true'
         working-directory: collector
@@ -53,6 +60,7 @@ jobs:
           SOLAR_CREDENTIALS_JSON: ${{ secrets.SOLAR_CREDENTIALS_JSON }}
           SOLAR_PLATFORMS: ${{ inputs.platforms }}
         run: node refresh.mjs
+
       - name: Encrypt Snapshot with AES-256-GCM & Publish to data Branch
         if: steps.check.outputs.ready == 'true'
         env:
@@ -61,9 +69,13 @@ jobs:
           node collector/encrypt-publish.mjs --input collector/data/snapshot.json --output /tmp/live-snapshot.enc.json
           git config user.name "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
-          git fetch origin data:data 2>/dev/null || git checkout --orphan data
-          git checkout data
-          git rm -rf . 2>/dev/null || true
+          if git ls-remote --exit-code --heads origin data >/dev/null 2>&1; then
+            git fetch origin data:data
+            git checkout data
+          else
+            git checkout --orphan data
+            git rm -rf . >/dev/null 2>&1 || true
+          fi
           cp /tmp/live-snapshot.enc.json ./live-snapshot.enc.json
           git add live-snapshot.enc.json
           git commit -m "chore(data): update encrypted snapshot $(date -u +'%Y-%m-%d %H:%M UTC')" || exit 0
