@@ -18,7 +18,7 @@ export const DEFAULT_SETTINGS: AppSettings = {
   githubProxyPrefix: "",
   githubToken: "",
   encryptPassphrase: "",
-  localBridgeUrl: "http://127.0.0.1:8787",
+  localBridgeUrl: "http://127.0.0.1:18787",
   serverApiUrl: "",
   serverApiToken: "",
   localDocsRoot: "",
@@ -45,7 +45,13 @@ function writeJson(key: string, value: unknown): void {
 
 export function loadSettings(): AppSettings {
   const v2 = readJson<Partial<AppSettings> | null>(KEYS.settings, null);
-  if (v2) return { ...DEFAULT_SETTINGS, ...v2 };
+  if (v2) {
+    const merged = { ...DEFAULT_SETTINGS, ...v2 };
+    if (merged.localBridgeUrl === "http://127.0.0.1:8787") {
+      merged.localBridgeUrl = "http://127.0.0.1:18787";
+    }
+    return merged;
+  }
   const v1 = readJson<Partial<AppSettings>>(KEYS.legacySettings, {});
   return {
     ...DEFAULT_SETTINGS,
