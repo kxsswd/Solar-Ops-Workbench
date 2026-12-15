@@ -172,6 +172,8 @@ export interface WeMeteringStation {
   missingCount: number;
 }
 
+export type PaymentCycleType = "monthly" | "quarterly" | "semiannual" | "annual" | "once";
+
 export interface PaymentItem {
   key: string;
   year: number;
@@ -183,6 +185,13 @@ export interface PaymentItem {
   amount: number;
   note: string;
   checked: boolean;
+  // v1.0.5 完整周期付款建模（向后兼容旧记录）
+  cycle?: PaymentCycleType;
+  totalPeriods?: number;
+  periodAmount?: number;
+  totalCycleAmount?: number;
+  paidPeriods?: number[];
+  startDate?: string;
 }
 
 export interface LedgerBundle {

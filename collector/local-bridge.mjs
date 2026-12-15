@@ -15,7 +15,7 @@ const RESULT_FILE = path.join(DATA_DIR, "refresh-result.json");
 const CAPTCHA_STATE_FILE = path.join(DATA_DIR, "captcha-state.json");
 const CAPTCHA_ANSWER_FILE = path.join(DATA_DIR, "captcha-answer.json");
 const CAPTCHA_RESULT_FILE = path.join(DATA_DIR, "captcha-result.json");
-const PORT = Number(process.env.PORT || 8787);
+const PORT = Number(process.env.PORT || 18787);
 const API_TOKEN = process.env.SOLAR_API_TOKEN || "";
 
 fs.mkdirSync(DATA_DIR, { recursive: true });

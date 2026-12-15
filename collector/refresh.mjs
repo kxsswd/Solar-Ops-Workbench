@@ -236,7 +236,30 @@ async function collectHuawei() {
     }
   });
   try {
-    await page.goto('https://cn.fusionsolar.huawei.com/unisso/login.action', { waitUntil: 'domcontentloaded', timeout: 45000 });
+    const huaweiEntries = [
+      'https://cn.fusionsolar.huawei.com/unisso/login.action',
+      'https://cn.fusionsolar.huawei.com/',
+      'https://pvms01cn.fusionsolar.huawei.com/',
+    ];
+    let huaweiLoaded = false;
+    let lastNavErr = null;
+    for (const entryUrl of huaweiEntries) {
+      try {
+        await page.goto(entryUrl, { waitUntil: 'domcontentloaded', timeout: 22000 });
+        huaweiLoaded = true;
+        break;
+      } catch (e) {
+        lastNavErr = e;
+        console.log(`[huawei] entry ${entryUrl} failed: ${String(e?.message || e).split('\n')[0]}`);
+      }
+    }
+    if (!huaweiLoaded) {
+      const msg = String(lastNavErr?.message || lastNavErr || '华为入口无法访问').replace(/\x1b\[[0-9;]*m/g, '');
+      if (/ERR_NAME_NOT_RESOLVED/i.test(msg)) {
+        throw new Error('华为域名 DNS 解析失败（cn.fusionsolar.huawei.com），请检查本机网络/DNS 或代理设置后重试');
+      }
+      throw new Error(msg.slice(0, 220));
+    }
     await waitUntil(async () => {
       if (stationListPayload) return true;
       if (page.url().includes('login.action')) return await page.locator('#username').isVisible().catch(() => false);
@@ -341,14 +364,24 @@ async function collectGrowatt() {
       'input[placeholder*="密码"]',
     ], credOf('growatt', 'password'), '古瑞瓦特密码');
     await page.locator('.loginB').click();
-    await waitUntil(() => Boolean(listPayload && totalPayload), 10000);
+    await waitUntil(() => Boolean(listPayload), 18000);
     if (!listPayload) {
+      if (page.url().includes('/login')) {
+        await page.goto('https://server-cn.growatt.com/selectPlant', { waitUntil: 'domcontentloaded', timeout: 25000 }).catch(() => {});
+        await page.waitForTimeout(2000);
+      }
       listPayload = await page.evaluate(async () => {
-        const res = await fetch('/selectPlant/getPlantList', { method: 'POST', headers: { 'Content-Type': 'application/x-www-form-urlencoded; charset=UTF-8' }, body: 'currPage=1&pageSize=20' });
-        return res.json();
+        const res = await fetch('/selectPlant/getPlantList', { method: 'POST', headers: { 'Content-Type': 'application/x-www-form-urlencoded; charset=UTF-8' }, body: 'currPage=1&pageSize=50' });
+        return res.ok ? res.json() : null;
       }).catch(() => null);
     }
-    if (!listPayload || !Array.isArray(listPayload.datas)) throw new Error('古瑞瓦特电站列表读取失败');
+    if (!listPayload || !Array.isArray(listPayload.datas)) {
+      const bodySnippet = (await page.locator('body').innerText().catch(() => '')).replace(/\s+/g, ' ').slice(0, 120);
+      if (/密码错误|用户名|账号不存在|验证码/.test(bodySnippet)) {
+        throw new Error(`古瑞瓦特登录校验未通过：${bodySnippet}`);
+      }
+      throw new Error('古瑞瓦特电站列表读取失败（可能登录超时或网络波动，请重试）');
+    }
     const stations = listPayload.datas.map((d) => ({
       name: d.plantName,
       status: (num(d.onlineNum) || 0) > 0 ? 'normal' : 'offline',
@@ -421,8 +454,8 @@ async function collectIsolarcloud() {
   let edgeBrowser = null;
   try {
     const gotoIsolar = async () => {
-      const first = 'https://www.isolarcloud.com/?lang=zh_CN';
-      const second = 'https://web3.isolarcloud.com.hk/?lang=zh_CN';
+      const first = 'https://web3.isolarcloud.com.cn/?lang=zh_CN';
+      const second = 'https://www.isolarcloud.com/?lang=zh_CN';
       try {
         await page.goto(first, { waitUntil: 'domcontentloaded', timeout: 30000 });
         console.log(`[isolar] loaded ${first} -> ${page.url()}`);
@@ -596,7 +629,7 @@ async function collectIsolarcloud() {
     let faultTotal = 0;
     try {
       await page.getByText('设备', { exact: true }).first().click({ timeout: 8000 });
-      await page.waitForTimeout(5000);
+      await page.waitForTimeout(2500);
       try {
         const deviceText = await page.locator('body').innerText();
         const deviceTotal = Number(firstMatch(deviceText, /共\s*(\d+)\s*条/)) || 0;
@@ -607,7 +640,7 @@ async function collectIsolarcloud() {
             const pager = page.locator('.el-pager li.number').filter({ hasText: new RegExp(`^\\s*${pageNo}\\s*$`) }).first();
             if (await pager.count()) await pager.click();
             else await page.locator('.btn-next').click();
-            await page.waitForTimeout(4000);
+            await page.waitForTimeout(1800);
           }
           const pageRows = await page.locator('tbody tr').evaluateAll((trs) => trs.filter((tr) => tr.offsetParent !== null).map((tr) => Array.from(tr.cells).map((td) => (td.innerText || '').replace(/\s+/g, ' ').trim())));
           rawDevices.push(...pageRows);
@@ -666,7 +699,7 @@ async function collectIsolarcloud() {
         console.log('isolarcloud devices', err.message);
       }
       await page.getByText('故障列表', { exact: true }).first().click({ timeout: 8000 });
-      await page.waitForTimeout(8000);
+      await page.waitForTimeout(3500);
       const faultText = await page.locator('body').innerText();
       faultTotal = Number(firstMatch(faultText, /共\s*(\d+)\s*条/)) || 0;
       const pages = faultTotal > 0 ? Math.ceil(faultTotal / 20) : 1;
@@ -676,7 +709,7 @@ async function collectIsolarcloud() {
           const pager = page.locator('.el-pager li.number').filter({ hasText: new RegExp(`^\\s*${pageNo}\\s*$`) }).first();
           if (await pager.count()) await pager.click();
           else await page.locator('.btn-next').click();
-          await page.waitForTimeout(4500);
+          await page.waitForTimeout(1800);
         }
         const pageRows = await page.locator('tbody tr').evaluateAll((trs) => trs.map((tr) => Array.from(tr.cells).map((td) => (td.innerText || '').replace(/\s+/g, ' ').trim())));
         rows.push(...pageRows);
@@ -906,25 +939,54 @@ async function fetchGinlongDevices(page) {
 async function collectGoodwe() {
   const { ctx, page } = await newPage('goodwe');
   try {
+    let interceptedGoodweToken = null;
+    page.on('response', async (resp) => {
+      try {
+        const u = resp.url();
+        if (/login|crosslogin|oauth|token/i.test(u) && resp.status() === 200) {
+          const j = await resp.json().catch(() => null);
+          const tk = j?.data?.token || j?.data?.sp_token || j?.token || j?.data?.accessToken;
+          if (tk && typeof tk === 'string') interceptedGoodweToken = tk;
+        }
+      } catch {}
+    });
+    const readGoodweToken = async () => {
+      if (interceptedGoodweToken) return interceptedGoodweToken;
+      return await page.evaluate(() => {
+        const keys = ['sp_token', 'token', 'access_token', 'Authorization', 'sems_token'];
+        for (const k of keys) {
+          const v = localStorage.getItem(k) || sessionStorage.getItem(k);
+          if (v && v !== 'null' && v !== 'undefined') return v.replace(/^"|"$/g, '');
+        }
+        return null;
+      }).catch(() => null);
+    };
+
     const doGoodweLogin = async () => {
       if (!page.url().includes('#/login')) {
         await page.goto('https://semsplus.goodwe.com/#/login', { waitUntil: 'domcontentloaded', timeout: 45000 });
       }
-      await page.locator('#account').waitFor({ state: 'visible', timeout: 10000 }).catch(() => {});
-      await page.locator('button:has-text("接受 Cookies")').click().catch(() => {});
-      await page.fill('#account', credOf('goodwe', 'username'));
-      await page.fill('#pwd', credOf('goodwe', 'password'));
-      const boxes = page.locator('input[type=checkbox]');
-      for (let i = 0; i < await boxes.count(); i++) if (await boxes.nth(i).isVisible()) await boxes.nth(i).check({ force: true }).catch(() => {});
-      await page.getByRole('button', { name: /登\s*录/ }).last().click();
-      await waitUntil(async () => !page.url().includes('#/login') && Boolean(await page.evaluate(() => localStorage.getItem('sp_token')).catch(() => null)), 15000);
-      await page.waitForTimeout(800);
-      const loginText = await page.locator('body').innerText().catch(() => '');
-      if (page.url().includes('#/login') && /账号或密码错误|账号不存在|密码错误|登录异常/i.test(loginText)) {
-        throw new Error('固德威账号或密码错误/登录异常，请打开 /setup 更新密码');
+      await page.locator('#account, input[placeholder*="账号"], input[placeholder*="手机"], input[placeholder*="邮箱"]').first().waitFor({ state: 'visible', timeout: 12000 }).catch(() => {});
+      await page.locator('button:has-text("接受 Cookies"), button:has-text("同意")').first().click().catch(() => {});
+      await fillFirst(page, ['#account', 'input[placeholder*="账号"]', 'input[placeholder*="手机"]', 'input[placeholder*="邮箱"]', 'input[type="text"]'], credOf('goodwe', 'username'), '固德威账号');
+      await fillFirst(page, ['#pwd', 'input[type="password"]', 'input[placeholder*="密码"]'], credOf('goodwe', 'password'), '固德威密码');
+      const boxes = page.locator('input[type=checkbox], .el-checkbox__input, .ant-checkbox-input');
+      for (let i = 0; i < await boxes.count(); i++) {
+        if (await boxes.nth(i).isVisible().catch(() => false)) {
+          await boxes.nth(i).click({ force: true }).catch(() => {});
+        }
       }
-      if (!(await page.evaluate(() => localStorage.getItem('sp_token')).catch(() => null))) {
-        throw new Error('固德威登录态获取失败');
+      await page.getByRole('button', { name: /登\s*录/ }).last().click({ force: true }).catch(async () => {
+        await page.locator('button[type="submit"], .login-btn').first().click({ force: true });
+      });
+      await waitUntil(async () => !page.url().includes('#/login') || Boolean(await readGoodweToken()), 22000);
+      await page.waitForTimeout(1000);
+      const loginText = await page.locator('body').innerText().catch(() => '');
+      if (page.url().includes('#/login') && /账号或密码错误|账号不存在|密码错误|登录异常|滑块|验证/i.test(loginText)) {
+        throw new Error('固德威账号密码错误或触发安全验证，请在设置中核对密码后重试');
+      }
+      if (!(await readGoodweToken())) {
+        throw new Error(`固德威登录态获取失败（当前页 ${page.url()}）`);
       }
     };
 
@@ -988,16 +1050,16 @@ async function collectGoodwe() {
       }
       return [...found.values()];
     };
-    let token = await page.evaluate(() => localStorage.getItem('sp_token')).catch(() => null);
+    let token = await readGoodweToken();
     console.log(`[goodwe] token ${token ? 'present' : 'missing'}`);
     if (!token) await doGoodweLogin();
-    token = await page.evaluate(() => localStorage.getItem('sp_token')).catch(() => null);
+    token = await readGoodweToken();
     if (!token) throw new Error('固德威登录态失效');
     let api = makeApi(token);
     let found = await resolveStations();
     if (!found.length) {
       await doGoodweLogin();
-      token = await page.evaluate(() => localStorage.getItem('sp_token')).catch(() => null);
+      token = await readGoodweToken();
       if (!token) throw new Error('固德威登录态失效');
       api = makeApi(token);
       found = await resolveStations();
@@ -1102,7 +1164,7 @@ async function collectHopewind() {
     if (ready !== 'cards') {
       await login();
       await page.goto(monitorUrl, { waitUntil: 'commit', timeout: 45000 });
-      await page.waitForTimeout(20000);
+      await page.waitForSelector('.matrix-card', { timeout: 20000 }).catch(() => {});
     }
     await page.waitForSelector('.matrix-card', { timeout: 60000 });
     await ctx.storageState({ path: path.join(AUTH, 'hopewind.json') }).catch(() => {});
@@ -1149,36 +1211,40 @@ async function collectHopewind() {
       }
     }
 
-    // 直接复用已加载好的 SPA 页面进行 Hash 路由切换，避免冷启动 4 个新页面导致超时和空数据
-    const deviceResults = [];
-    for (const st of stations) {
+    // 并发打开各电站设备页并使用动态元素等待，避免 4x20s 固定空等导致逆变器数据超时丢失
+    const deviceResults = await Promise.all(stations.map(async (st) => {
       const node = hopewindNodes[st.name];
-      if (!node) { deviceResults.push({ name: st.name, error: '缺少设备页 node' }); continue; }
+      if (!node) return { name: st.name, error: '缺少设备页 node' };
       let dp;
       try {
         dp = await ctx.newPage();
-        await dp.goto('https://www.hopewindcloud.com/#/cloud/details/device-details/index?type=plant&node=' + node, { waitUntil: 'domcontentloaded', timeout: 30000 });
-        await dp.waitForTimeout(20000);
+        await dp.goto('https://www.hopewindcloud.com/#/cloud/details/device-details/index?type=plant&node=' + node, { waitUntil: 'domcontentloaded', timeout: 25000 });
+        await waitUntil(async () => {
+          const hasTab = await dp.getByText('设备', { exact: true }).last().isVisible().catch(() => false);
+          const hasRow = await dp.locator('.el-table__body .el-table__row').first().isVisible().catch(() => false);
+          return hasTab || hasRow;
+        }, 18000);
         const later = dp.getByRole('button', { name: '下次再说' });
         if (await later.isVisible().catch(() => false)) {
           await later.click({ timeout: 2000 }).catch(() => {});
-          await dp.waitForTimeout(400);
+          await dp.waitForTimeout(300);
         }
         const devTab = dp.getByText('设备', { exact: true }).last();
-        await devTab.waitFor({ state: 'visible', timeout: 30000 }).catch(() => {});
         if (await devTab.isVisible().catch(() => false)) {
-          await devTab.click({ timeout: 10000 }).catch(() => {});
+          await devTab.click({ timeout: 6000 }).catch(() => {});
         }
-        await dp.locator('.el-table__body .el-table__row').first().waitFor({ state: 'visible', timeout: 30000 }).catch(() => {});
-        await dp.waitForTimeout(1000);
-        const rows = await dp.locator('.el-table__body .el-table__row').evaluateAll((rs) => rs.map((r) => [...r.querySelectorAll('.el-table__cell')].map((c) => c.innerText.trim())));
-        deviceResults.push({ name: st.name, rows });
+        await dp.locator('.el-table__body .el-table__row').first().waitFor({ state: 'visible', timeout: 18000 }).catch(() => {});
+        await dp.waitForTimeout(800);
+        const rows = await dp.locator('.el-table__body .el-table__row').evaluateAll((rs) =>
+          rs.map((r) => [...r.querySelectorAll('.el-table__cell, td')].map((c) => (c.innerText || '').trim()))
+        );
+        return { name: st.name, rows };
       } catch (e) {
-        deviceResults.push({ name: st.name, error: String(e.message || e).slice(0, 80) });
+        return { name: st.name, error: String(e.message || e).replace(/\x1b\[[0-9;]*m/g, '').slice(0, 80) };
       } finally {
         if (dp) await dp.close().catch(() => {});
       }
-    }
+    }));
 
     for (const result of deviceResults) {
       const st = stations.find((x) => x.name === result.name);
@@ -1298,6 +1364,10 @@ async function collectWe() {
       }));
       return { id: station.id, name: station.name, points };
     }));
+    const validCount = stations.reduce((acc, st) => acc + st.points.reduce((pAcc, pt) => pAcc + Object.values(pt.values || {}).filter((v) => v != null).length, 0), 0);
+    if (validCount === 0) {
+      throw new Error('WE 平台登录态失效或未返回底码数值，请在「计量底码」页点击「输入验证码采集」');
+    }
     return {
       name: '固德威 WE 平台',
       short: 'WE',
@@ -1396,7 +1466,7 @@ function withPlatformTimeout(promise, ms, label) {
 
 await Promise.allSettled(jobs.map(async ([id, fn]) => {
   const t = Date.now();
-  const attemptTimeout = id === 'hopewind' ? 95000 : 70000;
+  const attemptTimeout = (id === 'hopewind' || id === 'isolarcloud') ? 115000 : 75000;
   try {
     let value;
     try {
@@ -1424,7 +1494,7 @@ await Promise.allSettled(jobs.map(async ([id, fn]) => {
     }
   } catch (reason) {
     timings[id] = Date.now() - t;
-    const msg = String(reason?.message || reason || '未知错误').slice(0, 300);
+    const msg = String(reason?.message || reason || '未知错误').replace(/\x1b\[[0-9;]*m/g, '').slice(0, 300);
     failures.push({ id, error: msg, stage: classifyFailure(msg), durationMs: timings[id] });
     const old = snapshot.platforms.find((p) => p.id === id);
     if (old && old.fetchStatus !== 'error') old.fetchStatus = 'live';

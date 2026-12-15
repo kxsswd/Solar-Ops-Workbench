@@ -36,9 +36,56 @@ export interface BridgeHealthInfo {
 function norm(s: string): string {
   return String(s || "")
     .replace(/\s+/g, "")
-    .replace(/[（）()]/g, "")
-    .replace(/分布式光伏发电项目|分布式光伏电站|分布式光伏|光伏发电项目|光伏电站|光伏项目|项目|电站|有限公司|有限责任公司|公司/g, "")
+    .replace(/[（）()\[\]【】\-_.·]/g, "")
+    .replace(/\d+(?:\.\d+)?\s*(?:mwp|kwp|mw|kw)/gi, "")
+    .replace(/自发自用余电上网|自发自用|余电上网|全额上网|分布式光伏发电项目|分布式光伏电站|分布式光伏|光伏发电项目|光伏电站|光伏项目|发电项目|项目|场站|电站|有限责任公司|股份有限公司|有限公司|公司/g, "")
     .toLowerCase();
+}
+
+function isGarbageStationName(name?: string): boolean {
+  const clean = String(name || "").replace(/\s+/g, "");
+  if (!clean) return true;
+  if (/^日一二三四五六$/.test(clean)) return true;
+  if (/^\d{5,}$/.test(clean)) return true;
+  return false;
+}
+
+function mapRawDevices(lp: any, ls: any, sid: string, stationShort: string, startIdx = 0): InverterDevice[] {
+  const pdef = PV_PLATFORMS.find((p) => p.id === lp.id);
+  const out: InverterDevice[] = [];
+  for (const d of ls.devices || []) {
+    const rawPow = Number(d.powerKw ?? d.pAc ?? 0) || 0;
+    let dStatus = normalizeDeviceStatus(d.status || d.runStatus);
+    if (dStatus === "normal" && rawPow <= 0 && /待机|休眠|停机|无功率|standby/i.test(String(d.runStatus || ""))) {
+      dStatus = "standby";
+    }
+    const safeId = `${lp.id}-${startIdx + out.length + 1}-${String(d.sn || d.name || out.length).replace(/[^A-Za-z0-9_-]/g, "-").slice(0, 42)}`;
+    out.push({
+      id: safeId,
+      sid,
+      stationShort,
+      name: d.name || "逆变器",
+      sn: d.sn || "",
+      model: d.model || "—",
+      platformId: lp.id,
+      platformShort: pdef?.short || lp.short || lp.id,
+      platformColor: pdef?.color || "#64748b",
+      platformUrl: pdef?.url || "#",
+      status: dStatus,
+      runStatus:
+        String(d.runStatus || d.statusText || "").trim() ||
+        (dStatus === "offline" ? "设备离线/通讯中断" : dStatus === "standby" ? "待机/未发电" : dStatus === "warning" ? "运行告警" : "并网运行"),
+      powerKw: Number(d.powerKw ?? d.pAc ?? 0) || 0,
+      todayKwh: Number(d.todayKwh ?? d.proToday ?? 0) || 0,
+      totalMwh: Number(((Number(d.totalKwh ?? d.proTotal ?? 0) || 0) / 1000).toFixed(2)),
+      tempC: d.tempC ?? d.temp ?? null,
+      lastSeen: String(d.updatedAt || ls.lastUpdate || "").replace("T", " ").slice(0, 16),
+      alarmCount: 0,
+      strings: Array.isArray(d.strings) ? d.strings : [],
+      stringsSource: Array.isArray(d.strings) && d.strings.length ? "platform" : "platform-not-provided",
+    });
+  }
+  return out;
 }
 
 function normalizeDeviceStatus(raw?: string): "offline" | "warning" | "standby" | "normal" {
@@ -76,17 +123,43 @@ export function mergeRawSnapshotWithLedger(
 
   for (const st of baseStations) {
     const matched: Array<{ lp: any; ls: any }> = [];
+    const stShortNorm = norm(st.short);
+    const stFullNorm = norm(st.full);
+    const stShortRaw = String(st.short || "").replace(/\s+/g, "").toLowerCase();
+
+    // 第一轮：按台账「06 监控接入」显式配置的平台与站名匹配
     for (const pm of st.platforms || []) {
       const lp = liveMap.get(pm.id);
       if (!lp) continue;
       const target = norm(pm.platName);
-      const list: any[] = lp.stations || [];
+      const list: any[] = (lp.stations || []).filter((x: any) => !isGarbageStationName(x.name));
       let ls = list.find((x) => norm(x.name) === target);
-      if (!ls) ls = list.find((x) => target && (norm(x.name).includes(target) || target.includes(norm(x.name))));
-      if (!ls) ls = list.find((x) => norm(x.name).includes(norm(st.short)));
-      if (ls) {
+      if (!ls) ls = list.find((x) => target && target.length >= 2 && (norm(x.name).includes(target) || target.includes(norm(x.name))));
+      if (!ls && stShortNorm.length >= 2) ls = list.find((x) => norm(x.name).includes(stShortNorm));
+      if (ls && !used.has(`${lp.id}::${ls.name}`)) {
         used.add(`${lp.id}::${ls.name}`);
         matched.push({ lp, ls });
+      }
+    }
+
+    // 第二轮兜底：若台账未写死监控站名或平台标识不一致，自动按电站简称/全称跨平台智能关联
+    if (!matched.length && (stShortNorm.length >= 2 || stFullNorm.length >= 3)) {
+      for (const lp of livePlatforms) {
+        const list: any[] = (lp.stations || []).filter((x: any) => !isGarbageStationName(x.name));
+        const ls = list.find((x) => {
+          if (used.has(`${lp.id}::${x.name}`)) return false;
+          const xNorm = norm(x.name);
+          const xRaw = String(x.name || "").replace(/\s+/g, "").toLowerCase();
+          if (!xNorm) return false;
+          if (stShortNorm.length >= 2 && (xNorm.includes(stShortNorm) || stShortNorm.includes(xNorm))) return true;
+          if (stShortRaw.length >= 2 && xRaw.includes(stShortRaw)) return true;
+          if (stFullNorm.length >= 3 && (xNorm.includes(stFullNorm) || stFullNorm.includes(xNorm))) return true;
+          return false;
+        });
+        if (ls) {
+          used.add(`${lp.id}::${ls.name}`);
+          matched.push({ lp, ls });
+        }
       }
     }
 
@@ -98,43 +171,33 @@ export function mergeRawSnapshotWithLedger(
     let platCapKwp = 0;
 
     for (const { lp, ls } of matched) {
-      const pdef = PV_PLATFORMS.find((p) => p.id === lp.id);
       powerKw += Number(ls.powerKw) || 0;
       todayKwh += Number(ls.todayKwh) || 0;
       alarmCount += Number(ls.alarmCount) || 0;
       platCapKwp += Number(ls.capacityKwp) || 0;
 
-      for (const d of ls.devices || []) {
-        const dStatus = normalizeDeviceStatus(d.status);
-        const safeId = `${lp.id}-${devices.length + 1}-${String(d.sn || d.name || devices.length).replace(/[^A-Za-z0-9_-]/g, "-").slice(0, 42)}`;
-        devices.push({
-          id: safeId,
-          sid: st.id,
-          stationShort: st.short,
-          name: d.name || "逆变器",
-          sn: d.sn || "",
-          model: d.model || "—",
-          platformId: lp.id,
-          platformShort: pdef?.short || lp.short || lp.id,
-          platformColor: pdef?.color || "#64748b",
-          platformUrl: pdef?.url || "#",
-          status: dStatus,
-          runStatus:
-            String(d.runStatus || d.statusText || "").trim() ||
-            (dStatus === "offline" ? "设备离线/通讯中断" : dStatus === "standby" ? "待机/未发电" : dStatus === "warning" ? "运行告警" : "并网运行"),
-          powerKw: Number(d.powerKw ?? d.pAc ?? 0) || 0,
-          todayKwh: Number(d.todayKwh ?? d.proToday ?? 0) || 0,
-          totalMwh: Number(((Number(d.totalKwh ?? d.proTotal ?? 0) || 0) / 1000).toFixed(2)),
-          tempC: d.tempC ?? d.temp ?? null,
-          lastSeen: String(d.updatedAt || ls.lastUpdate || "").replace("T", " ").slice(0, 16),
-          alarmCount: 0,
-          strings: Array.isArray(d.strings) ? d.strings : [],
-          stringsSource: Array.isArray(d.strings) && d.strings.length ? "platform" : "platform-not-provided",
-        });
-      }
+      const mappedDevs = mapRawDevices(lp, ls, st.id, st.short, devices.length);
+      devices.push(...mappedDevs);
 
-      for (const a of ls.alarms || []) {
+      // 合并电站级告警 + 平台级告警（华为/阳光云/固德威/禾望等常把告警挂在 lp.alarms 下）
+      const lsNorm = norm(ls.name);
+      const stNorm = norm(st.short);
+      const platMatchedAlarms = (lp.alarms || []).filter((a: any) => {
+        const aStation = norm(a.station || "");
+        if (!aStation) return false;
+        return aStation === lsNorm || aStation.includes(lsNorm) || lsNorm.includes(aStation) || (stNorm.length >= 2 && aStation.includes(stNorm));
+      });
+      const combinedAlarms = [...(ls.alarms || []), ...platMatchedAlarms];
+      const seenAlarmKey = new Set<string>();
+
+      for (const a of combinedAlarms) {
         const devName = a.device || "";
+        const msgText = a.detail && a.title && !String(a.detail).includes(String(a.title))
+          ? `${a.title}（${a.detail}）`
+          : (a.title || a.msg || a.detail || "运行告警");
+        const dedupeKey = `${devName}|${msgText}|${a.time || ""}`;
+        if (seenAlarmKey.has(dedupeKey)) continue;
+        seenAlarmKey.add(dedupeKey);
         const hit = devices.find((d) => devName && (devName.includes(d.name) || d.name.includes(devName) || (d.sn && devName.includes(d.sn))));
         if (hit) hit.alarmCount += 1;
         alarms.push({
@@ -142,10 +205,10 @@ export function mergeRawSnapshotWithLedger(
           sid: st.id,
           short: st.short,
           inverterId: hit?.id,
-          time: String(a.time || "").replace("T", " ").slice(0, 16),
-          device: devName,
-          msg: a.title || a.msg || a.detail || "运行告警",
-          level: a.level === "offline" ? "offline" : a.level === "alarm" ? "warning" : "fault",
+          time: String(a.time || fmtHM(lp.lastUpdated) || "当前").replace("T", " ").slice(0, 16),
+          device: devName || `${lp.short || lp.id} 监测终端`,
+          msg: msgText,
+          level: a.level === "offline" ? "offline" : a.level === "warning" || a.level === "alarm" ? "warning" : "fault",
           state: a.status || "待处理",
         });
       }
@@ -155,12 +218,74 @@ export function mergeRawSnapshotWithLedger(
     const warn = devices.filter((d) => d.status === "warning").length;
     const standby = devices.filter((d) => d.status === "standby").length;
 
+    // 若设备离线/告警或平台标记告警但未展开逐条告警文本，则自动补充可读告警明细，避免右侧「当前与近期告警」显示 0 条
+    if (alarms.length === 0 && matched.length > 0) {
+      if (off > 0) {
+        const offNames = devices.filter((d) => d.status === "offline").slice(0, 3).map((d) => d.name).join("、");
+        alarms.push({
+          id: `${st.id}-a-off`,
+          sid: st.id,
+          short: st.short,
+          inverterId: devices.find((d) => d.status === "offline")?.id,
+          time: fmtHM(matched[0].lp.lastUpdated),
+          device: offNames || "逆变器",
+          msg: `检测到 ${off} 台逆变器处于离线/通讯中断状态`,
+          level: "offline",
+          state: "待排查",
+        });
+      }
+      if (warn > 0) {
+        const warnDev = devices.find((d) => d.status === "warning");
+        alarms.push({
+          id: `${st.id}-a-warn`,
+          sid: st.id,
+          short: st.short,
+          inverterId: warnDev?.id,
+          time: fmtHM(matched[0].lp.lastUpdated),
+          device: warnDev?.name || "逆变器",
+          msg: `检测到 ${warn} 台逆变器上报运行告警（${warnDev?.runStatus || "告警"}）`,
+          level: "warning",
+          state: "待处理",
+        });
+      } else if (alarmCount > 0 || matched.some((m) => m.ls.status === "warning")) {
+        alarms.push({
+          id: `${st.id}-a-plat`,
+          sid: st.id,
+          short: st.short,
+          time: fmtHM(matched[0].lp.lastUpdated),
+          device: matched.map((m) => m.lp.short || m.lp.id).join("/"),
+          msg: `监控平台报告 ${alarmCount > 0 ? `${alarmCount} 项` : ""}运行告警（平台未展开逐条故障码）`,
+          level: "warning",
+          state: "待核查",
+        });
+      } else if (matched.every((m) => m.ls.status === "offline")) {
+        alarms.push({
+          id: `${st.id}-a-st-off`,
+          sid: st.id,
+          short: st.short,
+          time: fmtHM(matched[0].lp.lastUpdated),
+          device: matched.map((m) => m.lp.short || m.lp.id).join("/"),
+          msg: "整站通讯离线，请检查采集器网络或供电",
+          level: "offline",
+          state: "待排查",
+        });
+      }
+    }
+
     let status: StationStatus = "unmonitored";
     if (matched.length) {
-      if (devices.length > 0 && off === devices.length) status = "offline";
-      else if (off > 0 || warn > 0 || alarmCount > 0 || matched.some((m) => m.ls.status === "warning" || m.ls.status === "offline")) status = "warning";
-      else if (devices.length > 0 && standby === devices.length) status = "standby";
-      else status = "normal";
+      if ((devices.length > 0 && off === devices.length) || (devices.length === 0 && matched.every((m) => m.ls.status === "offline"))) {
+        status = "offline";
+      } else if (off > 0 || warn > 0 || alarmCount > 0 || matched.some((m) => m.ls.status === "warning" || m.ls.status === "offline")) {
+        status = "warning";
+      } else if (
+        (devices.length > 0 && standby === devices.length) ||
+        (powerKw <= 0 && devices.every((d) => d.powerKw <= 0))
+      ) {
+        status = "standby";
+      } else {
+        status = "normal";
+      }
     }
 
     stationRows.push({
@@ -196,9 +321,12 @@ export function mergeRawSnapshotWithLedger(
   for (const lp of livePlatforms) {
     const pdef = PV_PLATFORMS.find((p) => p.id === lp.id);
     for (const ls of lp.stations || []) {
+      if (isGarbageStationName(ls.name)) continue;
       if (used.has(`${lp.id}::${ls.name}`)) continue;
       extIdx += 1;
       const id = `EXT-${lp.id}-${extIdx}`;
+      const extDevices = mapRawDevices(lp, ls, id, ls.name, 0);
+      const extOff = extDevices.filter((d) => d.status === "offline").length;
       stationRows.push({
         id,
         short: ls.name,
@@ -242,9 +370,9 @@ export function mergeRawSnapshotWithLedger(
         todayKwh: Number(ls.todayKwh) || 0,
         alarmCount: Number(ls.alarmCount) || 0,
         platCapKwp: Number(ls.capacityKwp) || 0,
-        inverters: [],
-        offlineDevices: 0,
-        totalDevices: (ls.devices || []).length,
+        inverters: extDevices,
+        offlineDevices: extOff,
+        totalDevices: extDevices.length,
         alarms: [],
         unmapped: true,
       });
@@ -262,7 +390,7 @@ export function mergeRawSnapshotWithLedger(
 
   const platformSummaries: PlatformSummary[] = PV_PLATFORMS.filter((p) => p.id !== "we-goodwe").map((pdef) => {
     const lp = liveMap.get(pdef.id);
-    const sts: any[] = lp?.stations || [];
+    const sts: any[] = (lp?.stations || []).filter((s: any) => !isGarbageStationName(s.name));
     return {
       id: pdef.id,
       short: pdef.short,
@@ -403,7 +531,7 @@ export async function loadWorkbenchData(
   if (runtimePlatform === "windows") {
     try {
       await ensureWindowsEmbeddedCollector();
-      const base = (settings.localBridgeUrl || "http://127.0.0.1:8787").trim().replace(/\/+$/, "");
+      const base = (settings.localBridgeUrl || "http://127.0.0.1:18787").trim().replace(/\/+$/, "");
       const res = await bridgeHttpJson<any>("GET", `${base}/api/snapshot`);
       if (res.ok) {
         const raw = res.data;
@@ -458,7 +586,7 @@ export async function runWindowsEmbeddedCollection(
   const status = await ensureWindowsEmbeddedCollector();
   if (!status.ok) throw new Error(status.message || "内置采集引擎未能启动");
 
-  const base = (settings.localBridgeUrl || status.url || "http://127.0.0.1:8787").trim().replace(/\/+$/, "");
+  const base = (settings.localBridgeUrl || status.url || "http://127.0.0.1:18787").trim().replace(/\/+$/, "");
 
   const activeCreds: Record<string, { username: string; password: string }> = {};
   for (const [pid, c] of Object.entries(creds)) {

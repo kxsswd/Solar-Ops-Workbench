@@ -397,7 +397,14 @@ export default function App() {
               />
             )}
 
-            {nav === "metering" && <MeteringView weMetering={snapshot.weMetering} />}
+            {nav === "metering" && (
+              <MeteringView
+                weMetering={snapshot.weMetering}
+                runtimePlatform={runtimePlatform}
+                onOpenWeCaptcha={() => handleOpenCaptchaPlatform("we-goodwe", "固德威 WE 计量平台")}
+                onOpenWeAndroid={() => handleOpenAndroidWebCollector("we-goodwe")}
+              />
+            )}
 
             {nav === "finance" && (
               <FinanceView
@@ -405,6 +412,9 @@ export default function App() {
                 stations={snapshot.stations}
                 onTogglePaid={(key: string) =>
                   updatePayments((list) => list.map((p) => (p.key === key ? { ...p, checked: !p.checked } : p)))
+                }
+                onUpdatePayment={(updated) =>
+                  updatePayments((list) => list.map((p) => (p.key === updated.key ? updated : p)))
                 }
                 onAddPayment={(item) => updatePayments((list) => [item, ...list])}
                 onDeletePayment={(key: string) => updatePayments((list) => list.filter((p) => p.key !== key))}
