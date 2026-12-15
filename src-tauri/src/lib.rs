@@ -12,15 +12,37 @@ use std::os::windows::process::CommandExt;
 
 struct CollectorProcess(Mutex<Option<std::process::Child>>);
 
+#[derive(serde::Deserialize)]
+struct StationHint {
+    id: String,
+    short: String,
+    full: String,
+}
+
 #[derive(Serialize)]
-struct ScannedFile {
-    path: String,
+#[serde(rename_all = "camelCase")]
+struct LocalDocFileOut {
+    id: String,
+    sid: String,
+    code: String,
     name: String,
-    rel_path: String,
+    sub: String,
+    updated: String,
     size: u64,
+    abs_path: String,
+    rel_path: String,
     ext: String,
-    station_hint: Option<String>,
-    doc_code: Option<String>,
+    match_type: String,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct ScanDocsResponse {
+    root_path: String,
+    scanned_at: String,
+    total_files: usize,
+    matched_files: usize,
+    files: Vec<LocalDocFileOut>,
 }
 
 #[derive(Serialize)]
@@ -99,13 +121,42 @@ fn detect_station_code(rel: &str) -> Option<String> {
     None
 }
 
+fn match_station_for_path(rel_path: &str, stations: &[StationHint]) -> (String, String) {
+    if let Some(code) = detect_station_code(rel_path) {
+        if let Some(st) = stations.iter().find(|s| s.id.eq_ignore_ascii_case(&code)) {
+            return (st.id.clone(), "code".to_string());
+        }
+        return (code, "code".to_string());
+    }
+    let rel_lower = rel_path.to_lowercase();
+    for st in stations {
+        let short_clean = st.short.trim().to_lowercase();
+        if short_clean.chars().count() >= 2 && rel_lower.contains(&short_clean) {
+            return (st.id.clone(), "name".to_string());
+        }
+        let full_clean = st.full.trim().to_lowercase();
+        if full_clean.chars().count() >= 3 && rel_lower.contains(&full_clean) {
+            return (st.id.clone(), "name".to_string());
+        }
+    }
+    // 使用一级子目录名作为分组标识，避免未导入台账时文件不可见
+    let top_folder = rel_path.split('/').next().unwrap_or("未分类").to_string();
+    (top_folder, "folder".to_string())
+}
+
 #[tauri::command]
-fn scan_docs_folder(root_dir: String) -> Result<Vec<ScannedFile>, String> {
-    let root = Path::new(&root_dir);
+fn scan_docs_folder(
+    root_path: String,
+    stations: Option<Vec<StationHint>>,
+) -> Result<ScanDocsResponse, String> {
+    let root = Path::new(&root_path);
     if !root.exists() || !root.is_dir() {
         return Err("所选目录不存在或无法访问".to_string());
     }
-    let mut results = Vec::new();
+    let station_list = stations.unwrap_or_default();
+    let mut files = Vec::new();
+    let mut total_files: usize = 0;
+
     for entry in WalkDir::new(root)
         .max_depth(6)
         .follow_links(false)
@@ -120,6 +171,8 @@ fn scan_docs_folder(root_dir: String) -> Result<Vec<ScannedFile>, String> {
         if name.starts_with("~$") || name.starts_with('.') {
             continue;
         }
+        total_files += 1;
+
         let rel_path = path
             .strip_prefix(root)
             .unwrap_or(path)
@@ -129,35 +182,57 @@ fn scan_docs_folder(root_dir: String) -> Result<Vec<ScannedFile>, String> {
             .extension()
             .map(|s| s.to_string_lossy().to_lowercase())
             .unwrap_or_default();
-        let size = entry.metadata().map(|m| m.len()).unwrap_or(0);
-        let station_hint = detect_station_code(&rel_path);
-        let doc_code = detect_doc_code(&name).or_else(|| detect_doc_code(&rel_path));
-        results.push(ScannedFile {
-            path: path.to_string_lossy().to_string(),
+        let meta = entry.metadata().ok();
+        let size = meta.as_ref().map(|m| m.len()).unwrap_or(0);
+        let sub = path
+            .parent()
+            .and_then(|p| p.strip_prefix(root).ok())
+            .map(|p| p.to_string_lossy().replace('\\', "/"))
+            .unwrap_or_default();
+
+        let (sid, match_type) = match_station_for_path(&rel_path, &station_list);
+        let code = detect_doc_code(&name)
+            .or_else(|| detect_doc_code(&rel_path))
+            .unwrap_or_else(|| "其他".to_string());
+
+        files.push(LocalDocFileOut {
+            id: format!("doc-{}", total_files),
+            sid,
+            code,
             name,
-            rel_path,
+            sub,
+            updated: "".to_string(),
             size,
+            abs_path: path.to_string_lossy().to_string(),
+            rel_path,
             ext,
-            station_hint,
-            doc_code,
+            match_type,
         });
     }
-    Ok(results)
+
+    let matched_files = files.len();
+    Ok(ScanDocsResponse {
+        root_path,
+        scanned_at: "刚刚".to_string(),
+        total_files,
+        matched_files,
+        files,
+    })
 }
 
 #[tauri::command]
-fn reveal_in_explorer(file_path: String) -> Result<(), String> {
+fn reveal_in_explorer(path: String) -> Result<(), String> {
     #[cfg(target_os = "windows")]
     {
         std::process::Command::new("explorer")
-            .args(["/select,", &file_path])
+            .args(["/select,", &path])
             .spawn()
             .map_err(|e| format!("无法打开资源管理器: {}", e))?;
         return Ok(());
     }
     #[cfg(not(target_os = "windows"))]
     {
-        let _ = file_path;
+        let _ = path;
         Err("仅 Windows 桌面端支持打开本地文件目录".to_string())
     }
 }
