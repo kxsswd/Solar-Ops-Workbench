@@ -9,6 +9,7 @@ const SNAPSHOT = path.join(ROOT, 'data', 'snapshot.json');
 const RESULT = path.join(ROOT, 'data', 'refresh-result.json');
 const AUTH = path.join(ROOT, 'auth');
 
+await mkdir(path.join(ROOT, 'data'), { recursive: true }).catch(() => {});
 await mkdir(AUTH, { recursive: true }).catch(() => {});
 let CREDS = {};
 try { CREDS = loadCredentials().platforms; } catch (e) { console.error('[credentials]', e.message); }
@@ -18,6 +19,7 @@ let _writeQueue = Promise.resolve();
 function writeJsonAtomic(file, data) {
   const payload = JSON.stringify(data, null, 2);
   _writeQueue = _writeQueue.then(async () => {
+    await mkdir(path.dirname(file), { recursive: true }).catch(() => {});
     const tmp = `${file}.${process.pid}.${Date.now()}.tmp`;
     await writeFile(tmp, payload, 'utf8');
     await rename(tmp, file);
@@ -1185,7 +1187,15 @@ async function collectWe() {
   }
 }
 
-const snapshot = JSON.parse(await readFile(SNAPSHOT, 'utf8'));
+let snapshot;
+try {
+  snapshot = JSON.parse(await readFile(SNAPSHOT, 'utf8'));
+} catch {
+  snapshot = { meta: {}, platforms: [] };
+}
+if (!snapshot || typeof snapshot !== 'object') snapshot = { meta: {}, platforms: [] };
+if (!snapshot.meta || typeof snapshot.meta !== 'object') snapshot.meta = {};
+if (!Array.isArray(snapshot.platforms)) snapshot.platforms = [];
 
 // 组串/MPPT 明细由 collect-strings.mjs 独立采集，刷新时按 SN 保留，避免整轮覆盖丢失。
 const stringCache = new Map();
@@ -1212,9 +1222,10 @@ const jobs = [
   ['goodwe', collectGoodwe],
   ['hopewind', collectHopewind],
 ];
-if (process.env.REFRESH_ONLY) {
-  const only = new Set(process.env.REFRESH_ONLY.split(',').map((x) => x.trim()));
-  jobs.splice(0, jobs.length, ...jobs.filter(([id]) => only.has(id)));
+const platformFilterRaw = (process.env.REFRESH_ONLY || process.env.SOLAR_PLATFORMS || '').trim();
+if (platformFilterRaw) {
+  const only = new Set(platformFilterRaw.split(',').map((x) => x.trim()).filter(Boolean));
+  if (only.size) jobs.splice(0, jobs.length, ...jobs.filter(([id]) => only.has(id)));
 }
 
 const refreshT0 = Date.now();
@@ -1263,6 +1274,7 @@ await Promise.allSettled(jobs.map(async ([id, fn]) => {
     if (value) {
       const index = snapshot.platforms.findIndex((p) => p.id === id);
       if (index >= 0) snapshot.platforms[index] = { ...snapshot.platforms[index], ...value, fetchStatus: 'live' };
+      else snapshot.platforms.push({ id, ...value, fetchStatus: 'live' });
       snapshot.meta.generatedAt = nowIso;
       snapshot.meta.date = today;
       await writeJsonAtomic(SNAPSHOT, snapshot);
