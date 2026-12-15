@@ -288,7 +288,7 @@ async function collectHuawei() {
         alarmCount: 0,
       });
     }
-    const old = snapshot.platforms.find((p) => p.id === 'huawei');
+    const old = snapshot.platforms.find((p) => p.id === 'huawei') || { id: 'huawei', name: '华为智能光伏', short: '华为', stations: [], capacityKwp: 0, powerKw: 0, todayKwh: 0 };
     const stations = parsed.length ? parsed : old.stations.map((s) => ({ ...s }));
     let faultLeft = faultCount;
     let offlineLeft = offlineCount;
@@ -396,7 +396,7 @@ async function collectGrowatt() {
         }
       } catch (error) { console.log('growatt devices', station.name, error.message); }
     }
-    const old = snapshot.platforms.find((p) => p.id === 'growatt');
+    const old = snapshot.platforms.find((p) => p.id === 'growatt') || { id: 'growatt', name: '古瑞瓦特', short: '古瑞瓦特', stations: [], capacityKwp: 0, powerKw: 0, todayKwh: 0 };
     const total = totalPayload?.obj || {};
     return {
       ...old,
@@ -511,7 +511,7 @@ async function collectIsolarcloud() {
     }, 8000);
     const text = await page.locator('body').innerText();
     const lines = text.split('\n').map((s) => s.trim()).filter(Boolean);
-    const old = snapshot.platforms.find((p) => p.id === 'isolarcloud');
+    const old = snapshot.platforms.find((p) => p.id === 'isolarcloud') || { id: 'isolarcloud', name: '阳光云', short: '阳光云', stations: [], capacityKwp: 0, powerKw: 0, todayKwh: 0, warningCount: 0, normalCount: 0, offlineCount: 0, note: '' };
     const warningCount = num(firstMatch(text, /异常（(\d+)）/)) ?? num(firstMatch(text, /异常\s*（(\d+)）/)) ?? old.warningCount;
     const normalCount = num(firstMatch(text, /正常（(\d+)）/)) ?? old.normalCount;
     const offlineCount = num(firstMatch(text, /离线（(\d+)）/)) ?? old.offlineCount;
@@ -522,7 +522,21 @@ async function collectIsolarcloud() {
     const alarmNumbers = (alarmBlock.match(/\d+/g) || []).map(Number);
     const faultCount = Number.isFinite(alarmNumbers[0]) ? alarmNumbers[0] : 30;
     const alarmWarn = Number.isFinite(alarmNumbers[1]) ? alarmNumbers[1] : 3;
-    const stations = old.stations.map((station) => {
+    let seedStations = Array.isArray(old.stations) ? old.stations : [];
+    if (!seedStations.length) {
+      const discovered = [];
+      for (let i = 0; i < lines.length; i += 1) {
+        const stWord = lines[i];
+        if (stWord === '正常' || stWord === '故障' || stWord === '告警' || stWord === '离线') {
+          const candName = lines[i - 2] || lines[i - 1] || '';
+          if (candName && candName.length >= 2 && !/^(正常|故障|告警|离线|电站名称|全部|状态)$/.test(candName) && !discovered.some((x) => x.name === candName)) {
+            discovered.push({ name: candName, status: 'normal', alarmCount: 0, capacityKwp: 0, powerKw: 0, todayKwh: 0 });
+          }
+        }
+      }
+      seedStations = discovered;
+    }
+    const stations = seedStations.map((station) => {
       const idx = lines.findIndex((line) => line === station.name || (line.startsWith(station.name) && line.length <= station.name.length + 2));
       let status = station.status;
       let alarmCount = station.alarmCount;
@@ -711,10 +725,22 @@ async function collectGinlong() {
     }
     await ctx.storageState({ path: path.join(AUTH, 'ginlong.json') }).catch(() => {});
     const text = await page.locator('body').innerText();
-    const old = snapshot.platforms.find((p) => p.id === 'ginlong');
+    const old = snapshot.platforms.find((p) => p.id === 'ginlong') || { id: 'ginlong', name: '锦浪云', short: '锦浪', stations: [], capacityKwp: 0, powerKw: 0, todayKwh: 0 };
     const rows = await page.locator('tbody tr').evaluateAll((trs) => trs.map((tr) => (tr.innerText || '').replace(/\s+/g, ' ').trim()).filter(Boolean));
-    const excluded = old.stations.filter((station) => station.name.includes('马鞍一纺'));
-    const stations = old.stations
+    let ginSeed = Array.isArray(old.stations) ? old.stations : [];
+    if (!ginSeed.length && rows.length) {
+      ginSeed = rows.map((r) => {
+        const status = r.startsWith('在线') ? 'normal' : r.startsWith('报警') ? 'warning' : 'offline';
+        const parts = r.split(/\s+/);
+        const name = parts[1] || r.slice(0, 24);
+        const powerM = r.match(/([\d.]+)(k|M)W\s+([\d.]+)(k|M)Wp/);
+        const powerKw = powerM ? (powerM[2] === 'M' ? Number(powerM[1]) * 1000 : Number(powerM[1])) : 0;
+        const capKwp = powerM ? (powerM[4] === 'M' ? Number(powerM[3]) * 1000 : Number(powerM[3])) : 0;
+        return { name, status, powerKw, capacityKwp: capKwp, todayKwh: 0, alarmCount: 0 };
+      });
+    }
+    const excluded = ginSeed.filter((station) => station.name.includes('马鞍一纺'));
+    const stations = ginSeed
       .filter((station) => !station.name.includes('马鞍一纺'))
       .map((station) => {
       const row = rows.find((r) => r.includes(station.name));
@@ -927,7 +953,7 @@ async function collectGoodwe() {
     const alarmCount = ownAlarms.length;
     const alarms = ownAlarms.map((a) => ({ platform: '固德威（总）', station: a.stationname, level: a.alarmLevel?.includes('Fault') ? 'fault' : 'warning', title: a.warningNameZh || '设备告警', detail: `${a.deviceName || ''} · ${a.warningNameZh || ''}`, time: a.happentimes || '当前' }));
     if (!stations.length) throw new Error('固德威指定电站读取失败');
-    const old = snapshot.platforms.find((p) => p.id === 'goodwe');
+    const old = snapshot.platforms.find((p) => p.id === 'goodwe') || { id: 'goodwe', name: '固德威（总）', short: '固德威', stations: [], capacityKwp: 0, powerKw: 0, todayKwh: 0 };
     return {
       ...old,
       lastUpdated: nowIso,
@@ -1007,7 +1033,7 @@ async function collectHopewind() {
     if (!stations.length) throw new Error('禾望云电站列表读取失败');
     console.log(`[hopewind] station list ${stations.length} in ${Date.now() - t0}ms`);
 
-    const old = snapshot.platforms.find((p) => p.id === 'hopewind');
+    const old = snapshot.platforms.find((p) => p.id === 'hopewind') || { id: 'hopewind', name: '禾望云', short: '禾望', stations: [], capacityKwp: 0, powerKw: 0, todayKwh: 0 };
     const prevStations = new Map((old?.stations || []).map((x) => [x.name, x]));
     const hopewindNodes = {
       '猪牌翔项目': '1954718221724753921',
