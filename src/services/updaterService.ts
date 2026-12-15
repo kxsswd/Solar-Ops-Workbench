@@ -2,6 +2,7 @@ import { RuntimePlatform } from "../types/solar";
 
 export const APP_VERSION = "1.0.5";
 export const DEFAULT_UPDATE_REPO = "kxsswd/Solar-Ops-Workbench";
+export const DEFAULT_BROWSER_MIRROR = "https://ghfast.top/";
 
 export interface UpdateCheckResult {
   has_update: boolean;
@@ -17,6 +18,8 @@ export interface DownloadProgress {
   downloaded: number;
   total: number;
   percent: number;
+  speed_bps?: number;
+  channel?: string;
 }
 
 function compareSemver(a: string, b: string): number {
@@ -30,6 +33,29 @@ function compareSemver(a: string, b: string): number {
     if (va < vb) return -1;
   }
   return 0;
+}
+
+export function buildAcceleratedDownloadUrl(rawUrl: string, mirrorPrefix?: string): string {
+  const clean = (rawUrl || "").trim();
+  if (!clean) return "";
+  if (!/^https?:\/\/github\.com\//i.test(clean)) return clean;
+  const rawPrefix = (mirrorPrefix || "").trim() || DEFAULT_BROWSER_MIRROR;
+  const normalized = rawPrefix.endsWith("/") ? rawPrefix : `${rawPrefix}/`;
+  return `${normalized}${clean}`;
+}
+
+export function formatBytes(bytes: number): string {
+  if (!Number.isFinite(bytes) || bytes <= 0) return "0 B";
+  if (bytes >= 1024 * 1024) return `${(bytes / (1024 * 1024)).toFixed(1)} MB`;
+  if (bytes >= 1024) return `${(bytes / 1024).toFixed(0)} KB`;
+  return `${Math.round(bytes)} B`;
+}
+
+export function formatSpeed(bps?: number): string {
+  if (!bps || !Number.isFinite(bps) || bps <= 0) return "";
+  if (bps >= 1024 * 1024) return `${(bps / (1024 * 1024)).toFixed(2)} MB/s`;
+  if (bps >= 1024) return `${(bps / 1024).toFixed(0)} KB/s`;
+  return `${Math.round(bps)} B/s`;
 }
 
 export async function checkForAppUpdate(
@@ -96,10 +122,31 @@ export async function checkForAppUpdate(
   throw new Error("检查更新失败，请检查网络连接");
 }
 
+export async function openAcceleratedBrowserDownload(
+  platform: RuntimePlatform,
+  info: UpdateCheckResult,
+  mirrorPrefix?: string
+): Promise<string> {
+  const targetUrl = info.download_url
+    ? buildAcceleratedDownloadUrl(info.download_url, mirrorPrefix)
+    : info.release_url;
+  if (!targetUrl) {
+    throw new Error("未找到可用的安装包下载地址");
+  }
+  if (platform === "windows" || platform === "android") {
+    const { invoke } = await import("@tauri-apps/api/core");
+    await invoke("open_external_url", { url: targetUrl });
+    return "已通过系统浏览器打开加速下载链接";
+  }
+  window.open(targetUrl, "_blank", "noopener,noreferrer");
+  return "已打开加速下载链接";
+}
+
 export async function runPlatformUpdate(
   platform: RuntimePlatform,
   info: UpdateCheckResult,
-  onProgress?: (p: DownloadProgress) => void
+  onProgress?: (p: DownloadProgress) => void,
+  mirrorPrefix?: string
 ): Promise<string> {
   if (platform === "ios-pwa" || platform === "web") {
     if ("caches" in window) {
@@ -125,6 +172,8 @@ export async function runPlatformUpdate(
     });
   }
 
+  const cleanMirror = (mirrorPrefix || "").trim() || undefined;
+
   try {
     if (platform === "windows") {
       if (!info.download_url) {
@@ -134,6 +183,7 @@ export async function runPlatformUpdate(
       await invoke<string>("download_and_run_windows_installer", {
         url: info.download_url,
         filename: info.asset_name || `SolarOpsWorkbench-${info.latest_version}.exe`,
+        mirrorPrefix: cleanMirror,
       });
       return "新版安装包已下载完成并自动拉起安装向导";
     }
@@ -146,6 +196,7 @@ export async function runPlatformUpdate(
       const apkPath = await invoke<string>("download_android_apk_in_app", {
         url: info.download_url,
         filename: info.asset_name || `solar-ops-workbench-${info.latest_version}.apk`,
+        mirrorPrefix: cleanMirror,
       });
       const nativeInstaller = (window as any).NativeAndroidInstaller;
       if (nativeInstaller && typeof nativeInstaller.installApk === "function") {
@@ -154,8 +205,8 @@ export async function runPlatformUpdate(
         if (res === "NEED_PERMISSION") return "请在系统设置中允许「安装未知应用」后再次点击更新";
         throw new Error(String(res).replace(/^ERR:/, ""));
       }
-      await invoke("open_external_url", { url: info.download_url });
-      return "APK 下载完成，已打开系统下载链接";
+      await invoke("open_external_url", { url: buildAcceleratedDownloadUrl(info.download_url, cleanMirror) });
+      return "APK 下载完成，已打开加速下载链接";
     }
 
     return "无需更新";
