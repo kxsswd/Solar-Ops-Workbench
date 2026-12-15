@@ -4,9 +4,9 @@ on:
   workflow_dispatch:
     inputs:
       tag_name:
-        description: "发布版本号（如 v1.0.3）"
+        description: "发布版本号（如 v1.0.5）"
         required: true
-        default: "v1.0.3"
+        default: "v1.0.5"
   push:
     branches:
       - main
