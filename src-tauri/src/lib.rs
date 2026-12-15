@@ -61,6 +61,8 @@ struct DownloadProgressPayload {
     downloaded: u64,
     total: u64,
     percent: u8,
+    speed_bps: u64,
+    channel: String,
 }
 
 #[derive(Serialize)]
@@ -507,14 +509,408 @@ async fn check_app_update(
     })
 }
 
-async fn download_file_with_progress(
+#[derive(Clone)]
+struct ProbeHit {
+    channel: String,
+    url: String,
+    total: u64,
+    supports_range: bool,
+    probe_ms: u64,
+}
+
+fn build_download_candidates(url: &str, mirror_prefix: Option<&str>) -> Vec<(String, String)> {
+    let mut out: Vec<(String, String)> = Vec::new();
+    let is_github = url.starts_with("https://github.com/") || url.starts_with("http://github.com/");
+    if is_github {
+        if let Some(raw) = mirror_prefix {
+            let trimmed = raw.trim();
+            if !trimmed.is_empty() {
+                let normalized = if trimmed.ends_with('/') {
+                    trimmed.to_string()
+                } else {
+                    format!("{}/", trimmed)
+                };
+                out.push(("自定义加速镜像".to_string(), format!("{}{}", normalized, url)));
+            }
+        }
+        out.push((
+            "ghfast.top 加速节点".to_string(),
+            format!("https://ghfast.top/{}", url),
+        ));
+        out.push((
+            "gh-proxy.com 加速节点".to_string(),
+            format!("https://gh-proxy.com/{}", url),
+        ));
+        out.push((
+            "ghproxy.net 加速节点".to_string(),
+            format!("https://ghproxy.net/{}", url),
+        ));
+        out.push((
+            "gh.llkk.cc 加速节点".to_string(),
+            format!("https://gh.llkk.cc/{}", url),
+        ));
+        out.push(("GitHub 官方直连".to_string(), url.to_string()));
+    } else {
+        out.push(("直连下载".to_string(), url.to_string()));
+    }
+    out
+}
+
+fn parse_total_from_content_range(val: &str) -> Option<u64> {
+    val.rsplit('/').next()?.trim().parse::<u64>().ok()
+}
+
+fn is_html_content_type(headers: &reqwest::header::HeaderMap) -> bool {
+    headers
+        .get(reqwest::header::CONTENT_TYPE)
+        .and_then(|v| v.to_str().ok())
+        .map(|s| s.to_lowercase().contains("text/html"))
+        .unwrap_or(false)
+}
+
+async fn probe_fastest_candidates(candidates: Vec<(String, String)>) -> Vec<ProbeHit> {
+    let client = match reqwest::Client::builder()
+        .user_agent("Solar-Ops-Workbench-Updater/2.0")
+        .connect_timeout(std::time::Duration::from_secs(5))
+        .timeout(std::time::Duration::from_secs(7))
+        .redirect(reqwest::redirect::Policy::limited(10))
+        .build()
+    {
+        Ok(c) => c,
+        Err(_) => return Vec::new(),
+    };
+
+    let total_candidates = candidates.len();
+    let hits: std::sync::Arc<Mutex<Vec<ProbeHit>>> = std::sync::Arc::new(Mutex::new(Vec::new()));
+    let done_count = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+
+    for (channel, cand_url) in candidates {
+        let client = client.clone();
+        let hits = hits.clone();
+        let done_count = done_count.clone();
+        tauri::async_runtime::spawn(async move {
+            let started = std::time::Instant::now();
+            if let Ok(mut resp) = client
+                .get(&cand_url)
+                .header(reqwest::header::RANGE, "bytes=0-65535")
+                .send()
+                .await
+            {
+                let status = resp.status();
+                if !is_html_content_type(resp.headers())
+                    && (status == reqwest::StatusCode::PARTIAL_CONTENT || status.is_success())
+                {
+                    let (total, supports_range) = if status == reqwest::StatusCode::PARTIAL_CONTENT {
+                        let parsed = resp
+                            .headers()
+                            .get(reqwest::header::CONTENT_RANGE)
+                            .and_then(|v| v.to_str().ok())
+                            .and_then(parse_total_from_content_range)
+                            .unwrap_or(0);
+                        // 读取 64KB 探测包以测出真实吞吐耗时
+                        while let Ok(Some(_)) = resp.chunk().await {}
+                        (parsed, parsed > 0)
+                    } else {
+                        let len = resp.content_length().unwrap_or(0);
+                        let accept_ranges = resp
+                            .headers()
+                            .get(reqwest::header::ACCEPT_RANGES)
+                            .and_then(|v| v.to_str().ok())
+                            .map(|s| s.to_lowercase().contains("bytes"))
+                            .unwrap_or(false);
+                        let _ = resp.chunk().await;
+                        (len, accept_ranges && len > 0)
+                    };
+
+                    // 排除异常极小文本页（真实安装包均大于 100KB）
+                    if total == 0 || total >= 100_000 {
+                        let probe_ms = started.elapsed().as_millis() as u64;
+                        if let Ok(mut guard) = hits.lock() {
+                            guard.push(ProbeHit {
+                                channel,
+                                url: cand_url,
+                                total,
+                                supports_range,
+                                probe_ms,
+                            });
+                        }
+                    }
+                }
+            }
+            done_count.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        });
+    }
+
+    let wait_start = std::time::Instant::now();
+    let mut first_hit_at: Option<std::time::Instant> = None;
+    loop {
+        let finished = done_count.load(std::sync::atomic::Ordering::SeqCst);
+        let hit_len = hits.lock().map(|g| g.len()).unwrap_or(0);
+        if hit_len > 0 && first_hit_at.is_none() {
+            first_hit_at = Some(std::time::Instant::now());
+        }
+        if finished >= total_candidates {
+            break;
+        }
+        if let Some(t0) = first_hit_at {
+            if t0.elapsed() >= std::time::Duration::from_millis(1200) {
+                break;
+            }
+        }
+        if wait_start.elapsed() >= std::time::Duration::from_secs(8) {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(80)).await;
+    }
+
+    let mut list = hits.lock().map(|g| g.clone()).unwrap_or_default();
+    list.sort_by(|a, b| {
+        let a_custom = a.channel == "自定义加速镜像";
+        let b_custom = b.channel == "自定义加速镜像";
+        b_custom
+            .cmp(&a_custom)
+            .then_with(|| a.probe_ms.cmp(&b.probe_ms))
+    });
+    list
+}
+
+async fn download_chunked_with_progress(
     app: &AppHandle,
+    hit: &ProbeHit,
+    dest: &Path,
+) -> Result<(), String> {
+    use std::io::Write;
+    use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+    use std::sync::Arc;
+
+    const CONCURRENCY: usize = 6;
+    let total = hit.total;
+    if total == 0 {
+        return Err("文件大小未知，无法启用多线程分片".to_string());
+    }
+
+    if let Some(parent) = dest.parent() {
+        std::fs::create_dir_all(parent).map_err(|e| format!("创建临时目录失败: {}", e))?;
+    }
+
+    let parts_dir = dest.with_extension("parts");
+    let _ = std::fs::remove_dir_all(&parts_dir);
+    std::fs::create_dir_all(&parts_dir).map_err(|e| format!("创建分片目录失败: {}", e))?;
+
+    let chunk_size = (total + CONCURRENCY as u64 - 1) / CONCURRENCY as u64;
+    let mut ranges: Vec<(usize, u64, u64)> = Vec::new();
+    for i in 0..CONCURRENCY {
+        let start = i as u64 * chunk_size;
+        if start >= total {
+            break;
+        }
+        let end = ((i as u64 + 1) * chunk_size - 1).min(total - 1);
+        ranges.push((i, start, end));
+    }
+
+    let client = reqwest::Client::builder()
+        .user_agent("Solar-Ops-Workbench-Updater/2.0")
+        .connect_timeout(std::time::Duration::from_secs(15))
+        .timeout(std::time::Duration::from_secs(180))
+        .redirect(reqwest::redirect::Policy::limited(10))
+        .build()
+        .map_err(|e| format!("初始化分片下载器失败: {}", e))?;
+
+    let downloaded_atomic = Arc::new(AtomicU64::new(0));
+    let done_flag = Arc::new(AtomicBool::new(false));
+    let channel_label = format!("{} ({}线程加速)", hit.channel, ranges.len());
+
+    // 启动定时进度与实时网速上报任务
+    let emitter_app = app.clone();
+    let emitter_dl = downloaded_atomic.clone();
+    let emitter_done = done_flag.clone();
+    let emitter_channel = channel_label.clone();
+    let emitter_handle = tauri::async_runtime::spawn(async move {
+        let mut prev_dl: u64 = 0;
+        let mut prev_time = std::time::Instant::now();
+        let mut ema_speed: f64 = 0.0;
+        while !emitter_done.load(Ordering::Relaxed) {
+            tokio::time::sleep(std::time::Duration::from_millis(250)).await;
+            if emitter_done.load(Ordering::Relaxed) {
+                break;
+            }
+            let now = std::time::Instant::now();
+            let dl = emitter_dl.load(Ordering::Relaxed).min(total);
+            let dt = now.duration_since(prev_time).as_secs_f64();
+            if dt >= 0.2 {
+                let inst = (dl.saturating_sub(prev_dl) as f64) / dt;
+                ema_speed = if ema_speed <= 0.1 {
+                    inst
+                } else {
+                    ema_speed * 0.65 + inst * 0.35
+                };
+                prev_dl = dl;
+                prev_time = now;
+            }
+            let percent = ((dl as f64 / total as f64) * 100.0).min(99.0) as u8;
+            let _ = emitter_app.emit(
+                "update-download-progress",
+                DownloadProgressPayload {
+                    downloaded: dl,
+                    total,
+                    percent,
+                    speed_bps: ema_speed as u64,
+                    channel: emitter_channel.clone(),
+                },
+            );
+        }
+    });
+
+    let mut handles = Vec::with_capacity(ranges.len());
+    for (idx, start, end) in ranges {
+        let client = client.clone();
+        let url = hit.url.clone();
+        let part_path = parts_dir.join(format!("part_{}.bin", idx));
+        let dl_counter = downloaded_atomic.clone();
+        let expected_len = end - start + 1;
+
+        let handle = tauri::async_runtime::spawn(async move {
+            let mut last_err = String::new();
+            for attempt in 0..3 {
+                if attempt > 0 {
+                    tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+                }
+                let mut written: u64 = 0;
+                let res: Result<(), String> = async {
+                    let mut resp = client
+                        .get(&url)
+                        .header(reqwest::header::RANGE, format!("bytes={}-{}", start, end))
+                        .send()
+                        .await
+                        .map_err(|e| format!("分片 {} 请求失败: {}", idx, e))?;
+
+                    let status = resp.status();
+                    if is_html_content_type(resp.headers()) {
+                        return Err(format!("分片 {} 返回了异常网页内容", idx));
+                    }
+                    if status != reqwest::StatusCode::PARTIAL_CONTENT {
+                        return Err(format!("分片 {} 不支持 Range，状态 {}", idx, status));
+                    }
+
+                    let mut file = std::fs::File::create(&part_path)
+                        .map_err(|e| format!("创建分片文件失败: {}", e))?;
+                    while let Some(chunk) = resp
+                        .chunk()
+                        .await
+                        .map_err(|e| format!("分片 {} 读取流中断: {}", idx, e))?
+                    {
+                        file.write_all(&chunk)
+                            .map_err(|e| format!("写入分片文件失败: {}", e))?;
+                        let n = chunk.len() as u64;
+                        written += n;
+                        dl_counter.fetch_add(n, Ordering::Relaxed);
+                    }
+                    file.flush()
+                        .map_err(|e| format!("刷盘分片文件失败: {}", e))?;
+                    if written != expected_len {
+                        return Err(format!(
+                            "分片 {} 大小不完整 ({}/{})",
+                            idx, written, expected_len
+                        ));
+                    }
+                    Ok(())
+                }
+                .await;
+
+                match res {
+                    Ok(()) => return Ok(part_path),
+                    Err(e) => {
+                        if written > 0 {
+                            dl_counter.fetch_sub(written, Ordering::Relaxed);
+                        }
+                        last_err = e;
+                    }
+                }
+            }
+            Err(last_err)
+        });
+        handles.push(handle);
+    }
+
+    let mut part_paths: Vec<std::path::PathBuf> = Vec::with_capacity(handles.len());
+    let mut first_err: Option<String> = None;
+    for handle in handles {
+        match handle.await {
+            Ok(Ok(p)) => part_paths.push(p),
+            Ok(Err(e)) => {
+                if first_err.is_none() {
+                    first_err = Some(e);
+                }
+            }
+            Err(e) => {
+                if first_err.is_none() {
+                    first_err = Some(format!("下载线程异常: {}", e));
+                }
+            }
+        }
+    }
+
+    done_flag.store(true, Ordering::Relaxed);
+    let _ = emitter_handle.await;
+
+    if let Some(err) = first_err {
+        let _ = std::fs::remove_dir_all(&parts_dir);
+        return Err(err);
+    }
+
+    // 顺序合并全部分片
+    let tmp_dest = dest.with_extension("merging");
+    {
+        let mut out_file = std::fs::File::create(&tmp_dest)
+            .map_err(|e| format!("创建合并安装包失败: {}", e))?;
+        for part_path in &part_paths {
+            let mut part_file = std::fs::File::open(part_path)
+                .map_err(|e| format!("读取分片文件失败: {}", e))?;
+            std::io::copy(&mut part_file, &mut out_file)
+                .map_err(|e| format!("合并安装包失败: {}", e))?;
+        }
+        out_file
+            .flush()
+            .map_err(|e| format!("写入最终安装包失败: {}", e))?;
+    }
+    let _ = std::fs::remove_dir_all(&parts_dir);
+
+    let merged_len = std::fs::metadata(&tmp_dest).map(|m| m.len()).unwrap_or(0);
+    if merged_len != total {
+        let _ = std::fs::remove_file(&tmp_dest);
+        return Err(format!("安装包校验不完整 ({}/{})", merged_len, total));
+    }
+    if dest.exists() {
+        let _ = std::fs::remove_file(dest);
+    }
+    std::fs::rename(&tmp_dest, dest).map_err(|e| format!("保存安装包失败: {}", e))?;
+
+    let _ = app.emit(
+        "update-download-progress",
+        DownloadProgressPayload {
+            downloaded: total,
+            total,
+            percent: 100,
+            speed_bps: 0,
+            channel: channel_label,
+        },
+    );
+    Ok(())
+}
+
+async fn download_single_stream_with_progress(
+    app: &AppHandle,
+    channel: &str,
     url: &str,
     dest: &Path,
 ) -> Result<(), String> {
+    use std::io::Write;
+
     let client = reqwest::Client::builder()
         .user_agent("Solar-Ops-Workbench-Updater/2.0")
+        .connect_timeout(std::time::Duration::from_secs(15))
         .timeout(std::time::Duration::from_secs(300))
+        .redirect(reqwest::redirect::Policy::limited(10))
         .build()
         .map_err(|e| format!("初始化下载器失败: {}", e))?;
 
@@ -527,17 +923,22 @@ async fn download_file_with_progress(
     if !resp.status().is_success() {
         return Err(format!("下载失败，服务器返回 {}", resp.status()));
     }
+    if is_html_content_type(resp.headers()) {
+        return Err("镜像节点返回了网页而非安装包".to_string());
+    }
 
     let total = resp.content_length().unwrap_or(0);
     if let Some(parent) = dest.parent() {
         std::fs::create_dir_all(parent).map_err(|e| format!("创建临时目录失败: {}", e))?;
     }
+    let tmp_dest = dest.with_extension("downloading");
     let mut file =
-        std::fs::File::create(dest).map_err(|e| format!("创建安装包文件失败: {}", e))?;
+        std::fs::File::create(&tmp_dest).map_err(|e| format!("创建安装包文件失败: {}", e))?;
     let mut downloaded: u64 = 0;
-    let mut last_percent: u8 = 0;
+    let mut last_emit = std::time::Instant::now();
+    let mut prev_dl: u64 = 0;
+    let mut ema_speed: f64 = 0.0;
 
-    use std::io::Write;
     while let Some(chunk) = resp
         .chunk()
         .await
@@ -546,24 +947,115 @@ async fn download_file_with_progress(
         file.write_all(&chunk)
             .map_err(|e| format!("写入文件失败: {}", e))?;
         downloaded += chunk.len() as u64;
-        let percent = if total > 0 {
-            ((downloaded as f64 / total as f64) * 100.0).min(100.0) as u8
-        } else {
-            0
-        };
-        if percent != last_percent || downloaded == total {
-            last_percent = percent;
+        let now = std::time::Instant::now();
+        let dt = now.duration_since(last_emit).as_secs_f64();
+        if dt >= 0.25 || (total > 0 && downloaded == total) {
+            if dt >= 0.1 {
+                let inst = (downloaded.saturating_sub(prev_dl) as f64) / dt;
+                ema_speed = if ema_speed <= 0.1 {
+                    inst
+                } else {
+                    ema_speed * 0.65 + inst * 0.35
+                };
+            }
+            prev_dl = downloaded;
+            last_emit = now;
+            let percent = if total > 0 {
+                ((downloaded as f64 / total as f64) * 100.0).min(100.0) as u8
+            } else {
+                0
+            };
             let _ = app.emit(
                 "update-download-progress",
                 DownloadProgressPayload {
                     downloaded,
                     total,
                     percent,
+                    speed_bps: ema_speed as u64,
+                    channel: channel.to_string(),
                 },
             );
         }
     }
+    file.flush()
+        .map_err(|e| format!("写入文件刷盘失败: {}", e))?;
+    drop(file);
+
+    if total > 0 && downloaded != total {
+        let _ = std::fs::remove_file(&tmp_dest);
+        return Err(format!("安装包下载不完整 ({}/{})", downloaded, total));
+    }
+    if dest.exists() {
+        let _ = std::fs::remove_file(dest);
+    }
+    std::fs::rename(&tmp_dest, dest).map_err(|e| format!("保存安装包失败: {}", e))?;
+
+    let _ = app.emit(
+        "update-download-progress",
+        DownloadProgressPayload {
+            downloaded,
+            total: if total > 0 { total } else { downloaded },
+            percent: 100,
+            speed_bps: 0,
+            channel: channel.to_string(),
+        },
+    );
     Ok(())
+}
+
+async fn download_file_with_progress(
+    app: &AppHandle,
+    url: &str,
+    dest: &Path,
+    mirror_prefix: Option<&str>,
+) -> Result<(), String> {
+    let candidates = build_download_candidates(url, mirror_prefix);
+    let _ = app.emit(
+        "update-download-progress",
+        DownloadProgressPayload {
+            downloaded: 0,
+            total: 0,
+            percent: 0,
+            speed_bps: 0,
+            channel: "正在测速优选最快加速节点…".to_string(),
+        },
+    );
+
+    let hits = probe_fastest_candidates(candidates.clone()).await;
+    let mut last_err = String::from("所有下载节点均不可用");
+
+    if !hits.is_empty() {
+        for hit in &hits {
+            let res = if hit.supports_range && hit.total >= 2 * 1024 * 1024 {
+                match download_chunked_with_progress(app, hit, dest).await {
+                    Ok(()) => Ok(()),
+                    Err(_) => {
+                        download_single_stream_with_progress(app, &hit.channel, &hit.url, dest).await
+                    }
+                }
+            } else {
+                download_single_stream_with_progress(app, &hit.channel, &hit.url, dest).await
+            };
+            match res {
+                Ok(()) => return Ok(()),
+                Err(e) => {
+                    last_err = format!("{} 失败: {}", hit.channel, e);
+                }
+            }
+        }
+    }
+
+    // 兜底：若探测全部超时，按顺序直接尝试各候选节点
+    for (channel, cand_url) in candidates {
+        match download_single_stream_with_progress(app, &channel, &cand_url, dest).await {
+            Ok(()) => return Ok(()),
+            Err(e) => {
+                last_err = format!("{} 失败: {}", channel, e);
+            }
+        }
+    }
+
+    Err(format!("下载安装包失败，请重试或改用浏览器下载（{}）", last_err))
 }
 
 #[tauri::command]
@@ -571,6 +1063,7 @@ async fn download_and_run_windows_installer(
     app: AppHandle,
     url: String,
     filename: String,
+    mirror_prefix: Option<String>,
 ) -> Result<String, String> {
     #[cfg(target_os = "windows")]
     {
@@ -580,7 +1073,7 @@ async fn download_and_run_windows_installer(
             filename
         };
         let dest = std::env::temp_dir().join("solar_ops_update").join(safe_name);
-        download_file_with_progress(&app, &url, &dest).await?;
+        download_file_with_progress(&app, &url, &dest, mirror_prefix.as_deref()).await?;
         std::process::Command::new(&dest)
             .spawn()
             .map_err(|e| format!("拉起安装程序失败: {}", e))?;
@@ -588,7 +1081,7 @@ async fn download_and_run_windows_installer(
     }
     #[cfg(not(target_os = "windows"))]
     {
-        let _ = (app, url, filename);
+        let _ = (app, url, filename, mirror_prefix);
         Err("仅 Windows 桌面端支持自动运行安装包".to_string())
     }
 }
@@ -598,6 +1091,7 @@ async fn download_android_apk_in_app(
     app: AppHandle,
     url: String,
     filename: String,
+    mirror_prefix: Option<String>,
 ) -> Result<String, String> {
     let safe_name = if filename.trim().is_empty() {
         "solar-ops-workbench-update.apk".to_string()
@@ -610,7 +1104,7 @@ async fn download_android_apk_in_app(
         .or_else(|_| app.path().app_cache_dir())
         .map_err(|e| format!("无法获取缓存目录: {}", e))?;
     let dest = base_dir.join("updates").join(safe_name);
-    download_file_with_progress(&app, &url, &dest).await?;
+    download_file_with_progress(&app, &url, &dest, mirror_prefix.as_deref()).await?;
     Ok(dest.to_string_lossy().to_string())
 }
 
