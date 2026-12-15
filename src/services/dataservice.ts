@@ -1,0 +1,588 @@
+import { DEFAULT_DOCS_META } from "../data/defaultDocsMeta";
+import { PV_PLATFORMS } from "../data/platforms";
+import {
+  AlarmItem,
+  AppSettings,
+  InverterDevice,
+  LedgerBundle,
+  PlatformCredential,
+  PlatformSummary,
+  RuntimePlatform,
+  StationRow,
+  StationStatus,
+  WeMeteringStation,
+  WorkbenchSnapshot,
+} from "../types/solar";
+import {
+  loadCachedLedger,
+  loadCachedRawLive,
+  loadCachedSnapshot,
+  saveCachedRawLive,
+  saveCachedSnapshot,
+} from "../utils/storage";
+
+export interface BridgeHealthInfo {
+  ok: boolean;
+  refreshing: boolean;
+  lastStartedAt?: string | null;
+  lastFinishedAt?: string | null;
+  lastError?: string | null;
+  hasSnapshot?: boolean;
+  browserDetected?: string;
+  lanUrls?: string[];
+  logs?: string[];
+}
+
+function norm(s: string): string {
+  return String(s || "")
+    .replace(/\s+/g, "")
+    .replace(/[（）()]/g, "")
+    .replace(/分布式光伏发电项目|分布式光伏电站|分布式光伏|光伏发电项目|光伏电站|光伏项目|项目|电站|有限公司|有限责任公司|公司/g, "")
+    .toLowerCase();
+}
+
+function normalizeDeviceStatus(raw?: string): "offline" | "warning" | "standby" | "normal" {
+  const s = String(raw || "").toLowerCase();
+  if (/offline|离线|断连|通讯中断|未连接/.test(s)) return "offline";
+  if (/standby|待机/.test(s)) return "standby";
+  if (/warning|alarm|fault|故障|告警|异常/.test(s)) return "warning";
+  return "normal";
+}
+
+function fmtHM(iso?: string): string {
+  if (!iso) return "—";
+  const d = new Date(iso);
+  if (Number.isNaN(d.getTime())) return String(iso).slice(0, 16);
+  return `${String(d.getHours()).padStart(2, "0")}:${String(d.getMinutes()).padStart(2, "0")}`;
+}
+
+export function mergeRawSnapshotWithLedger(
+  rawLive: any,
+  ledger: LedgerBundle | null,
+  sourceLabel: string
+): WorkbenchSnapshot {
+  const livePlatforms: any[] = Array.isArray(rawLive?.platforms) ? rawLive.platforms : [];
+  const liveMap = new Map<string, any>(livePlatforms.map((p) => [p.id, p]));
+  const baseStations: StationRow[] = (ledger?.stations || []).map((s) => ({
+    ...s,
+    inverters: [],
+    alarms: [],
+    offlineDevices: 0,
+    totalDevices: 0,
+  }));
+
+  const used = new Set<string>();
+  const stationRows: StationRow[] = [];
+
+  for (const st of baseStations) {
+    const matched: Array<{ lp: any; ls: any }> = [];
+    for (const pm of st.platforms || []) {
+      const lp = liveMap.get(pm.id);
+      if (!lp) continue;
+      const target = norm(pm.platName);
+      const list: any[] = lp.stations || [];
+      let ls = list.find((x) => norm(x.name) === target);
+      if (!ls) ls = list.find((x) => target && (norm(x.name).includes(target) || target.includes(norm(x.name))));
+      if (!ls) ls = list.find((x) => norm(x.name).includes(norm(st.short)));
+      if (ls) {
+        used.add(`${lp.id}::${ls.name}`);
+        matched.push({ lp, ls });
+      }
+    }
+
+    const devices: InverterDevice[] = [];
+    const alarms: AlarmItem[] = [];
+    let powerKw = 0;
+    let todayKwh = 0;
+    let alarmCount = 0;
+    let platCapKwp = 0;
+
+    for (const { lp, ls } of matched) {
+      const pdef = PV_PLATFORMS.find((p) => p.id === lp.id);
+      powerKw += Number(ls.powerKw) || 0;
+      todayKwh += Number(ls.todayKwh) || 0;
+      alarmCount += Number(ls.alarmCount) || 0;
+      platCapKwp += Number(ls.capacityKwp) || 0;
+
+      for (const d of ls.devices || []) {
+        const dStatus = normalizeDeviceStatus(d.status);
+        const safeId = `${lp.id}-${devices.length + 1}-${String(d.sn || d.name || devices.length).replace(/[^A-Za-z0-9_-]/g, "-").slice(0, 42)}`;
+        devices.push({
+          id: safeId,
+          sid: st.id,
+          stationShort: st.short,
+          name: d.name || "逆变器",
+          sn: d.sn || "",
+          model: d.model || "—",
+          platformId: lp.id,
+          platformShort: pdef?.short || lp.short || lp.id,
+          platformColor: pdef?.color || "#64748b",
+          platformUrl: pdef?.url || "#",
+          status: dStatus,
+          runStatus:
+            String(d.runStatus || d.statusText || "").trim() ||
+            (dStatus === "offline" ? "设备离线/通讯中断" : dStatus === "standby" ? "待机/未发电" : dStatus === "warning" ? "运行告警" : "并网运行"),
+          powerKw: Number(d.powerKw ?? d.pAc ?? 0) || 0,
+          todayKwh: Number(d.todayKwh ?? d.proToday ?? 0) || 0,
+          totalMwh: Number(((Number(d.totalKwh ?? d.proTotal ?? 0) || 0) / 1000).toFixed(2)),
+          tempC: d.tempC ?? d.temp ?? null,
+          lastSeen: String(d.updatedAt || ls.lastUpdate || "").replace("T", " ").slice(0, 16),
+          alarmCount: 0,
+          strings: Array.isArray(d.strings) ? d.strings : [],
+          stringsSource: Array.isArray(d.strings) && d.strings.length ? "platform" : "platform-not-provided",
+        });
+      }
+
+      for (const a of ls.alarms || []) {
+        const devName = a.device || "";
+        const hit = devices.find((d) => devName && (devName.includes(d.name) || d.name.includes(devName) || (d.sn && devName.includes(d.sn))));
+        if (hit) hit.alarmCount += 1;
+        alarms.push({
+          id: `${st.id}-a-${alarms.length + 1}`,
+          sid: st.id,
+          short: st.short,
+          inverterId: hit?.id,
+          time: String(a.time || "").replace("T", " ").slice(0, 16),
+          device: devName,
+          msg: a.title || a.msg || a.detail || "运行告警",
+          level: a.level === "offline" ? "offline" : a.level === "alarm" ? "warning" : "fault",
+          state: a.status || "待处理",
+        });
+      }
+    }
+
+    const off = devices.filter((d) => d.status === "offline").length;
+    const warn = devices.filter((d) => d.status === "warning").length;
+    const standby = devices.filter((d) => d.status === "standby").length;
+
+    let status: StationStatus = "unmonitored";
+    if (matched.length) {
+      if (devices.length > 0 && off === devices.length) status = "offline";
+      else if (off > 0 || warn > 0 || alarmCount > 0 || matched.some((m) => m.ls.status === "warning" || m.ls.status === "offline")) status = "warning";
+      else if (devices.length > 0 && standby === devices.length) status = "standby";
+      else status = "normal";
+    }
+
+    stationRows.push({
+      ...st,
+      status,
+      powerKw,
+      todayKwh,
+      alarmCount,
+      platCapKwp: platCapKwp || st.capMwp * 1000,
+      inverters: devices,
+      offlineDevices: off,
+      totalDevices: devices.length,
+      alarms,
+      platforms: matched.length
+        ? matched.map(({ lp, ls }) => {
+            const pdef = PV_PLATFORMS.find((p) => p.id === lp.id);
+            return {
+              id: lp.id,
+              short: pdef?.short || lp.short || lp.id,
+              color: pdef?.color || "#64748b",
+              platName: ls.name,
+              status: ls.status === "offline" ? "offline" : ls.status === "warning" || (ls.alarmCount || 0) > 0 ? "warning" : "normal",
+              alarms: Number(ls.alarmCount) || 0,
+              mode: lp.fetchStatus === "live" ? "live" : "cache",
+              updated: fmtHM(lp.lastUpdated),
+            };
+          })
+        : st.platforms,
+    });
+  }
+
+  let extIdx = 0;
+  for (const lp of livePlatforms) {
+    const pdef = PV_PLATFORMS.find((p) => p.id === lp.id);
+    for (const ls of lp.stations || []) {
+      if (used.has(`${lp.id}::${ls.name}`)) continue;
+      extIdx += 1;
+      const id = `EXT-${lp.id}-${extIdx}`;
+      stationRows.push({
+        id,
+        short: ls.name,
+        full: ls.name,
+        projectCompany: "",
+        owner: "",
+        capMwp: Number(((Number(ls.capacityKwp) || 0) / 1000).toFixed(3)),
+        prov: "",
+        city: "",
+        district: "",
+        address: "",
+        grid: "",
+        volt: "",
+        mode: "",
+        roof: "",
+        modules: "",
+        invertersText: "",
+        transformer: "",
+        cable: "",
+        ops: "",
+        phone: "",
+        note: "监控平台已直采实时数据，可导入电站 Excel 台账自动关联完整信息",
+        monitorText: pdef?.short || lp.id,
+        docs: {},
+        equipment: [],
+        contracts: [],
+        platforms: [
+          {
+            id: lp.id,
+            short: pdef?.short || lp.id,
+            color: pdef?.color || "#64748b",
+            platName: ls.name,
+            status: ls.status === "offline" ? "offline" : ls.status === "warning" || (ls.alarmCount || 0) > 0 ? "warning" : "normal",
+            alarms: Number(ls.alarmCount) || 0,
+            mode: lp.fetchStatus === "live" ? "live" : "cache",
+            updated: fmtHM(lp.lastUpdated),
+          },
+        ],
+        status: ls.status === "offline" ? "offline" : ls.status === "warning" || (ls.alarmCount || 0) > 0 ? "warning" : "normal",
+        powerKw: Number(ls.powerKw) || 0,
+        todayKwh: Number(ls.todayKwh) || 0,
+        alarmCount: Number(ls.alarmCount) || 0,
+        platCapKwp: Number(ls.capacityKwp) || 0,
+        inverters: [],
+        offlineDevices: 0,
+        totalDevices: (ls.devices || []).length,
+        alarms: [],
+        unmapped: true,
+      });
+    }
+  }
+
+  const statusWeight: Record<StationStatus, number> = {
+    offline: 0,
+    warning: 1,
+    standby: 2,
+    normal: 3,
+    unmonitored: 4,
+  };
+  stationRows.sort((a, b) => statusWeight[a.status] - statusWeight[b.status] || b.alarmCount - a.alarmCount || a.id.localeCompare(b.id));
+
+  const platformSummaries: PlatformSummary[] = PV_PLATFORMS.filter((p) => p.id !== "we-goodwe").map((pdef) => {
+    const lp = liveMap.get(pdef.id);
+    const sts: any[] = lp?.stations || [];
+    return {
+      id: pdef.id,
+      short: pdef.short,
+      name: pdef.name,
+      color: pdef.color,
+      url: pdef.url,
+      mode: lp ? (lp.fetchStatus === "live" ? "live" : "cache") : "unconfigured",
+      updated: fmtHM(lp?.lastUpdated || rawLive?.meta?.lastRefreshAt),
+      stations: sts.length,
+      devices: sts.reduce((acc, s) => acc + (s.devices?.length || 0), 0),
+      capKwp: sts.reduce((acc, s) => acc + (Number(s.capacityKwp) || 0), 0),
+      powerKw: sts.reduce((acc, s) => acc + (Number(s.powerKw) || 0), 0),
+      todayKwh: sts.reduce((acc, s) => acc + (Number(s.todayKwh) || 0), 0),
+      alarms: sts.reduce((acc, s) => acc + (Number(s.alarmCount) || 0), 0),
+      needsCaptcha: pdef.needsCaptcha,
+    };
+  });
+
+  const historyAlarms: AlarmItem[] = stationRows
+    .flatMap((s) => s.alarms)
+    .sort((a, b) => String(b.time).localeCompare(String(a.time)));
+
+  const weMetering: Record<string, WeMeteringStation> = {};
+  for (const ws of rawLive?.wePlatform?.stations || []) {
+    const key = /红旗/.test(ws.name) ? "hongqi" : /鼎智/.test(ws.name) ? "dingzhi" : ws.id || ws.name;
+    weMetering[key] = {
+      name: ws.name,
+      points: (ws.points || []).map((pt: any) => {
+        const v = pt.values || {};
+        return {
+          name: pt.name,
+          sub: pt.deviceName || "",
+          up: [v.upTotal, v.upSharp, v.upPeak, v.upFlat, v.upValley].map((x) => (x == null ? "—" : x)),
+          down: [v.downTotal, v.downSharp, v.downPeak, v.downFlat, v.downValley].map((x) => (x == null ? "—" : x)),
+        };
+      }),
+      missingCount: (ws.points || []).reduce(
+        (acc: number, pt: any) => acc + Object.values(pt.values || {}).filter((v) => v == null).length,
+        0
+      ),
+    };
+  }
+
+  return {
+    meta: {
+      date: new Date().toISOString().slice(0, 10),
+      lastRefreshAt: rawLive?.meta?.lastRefreshAt || rawLive?.meta?.generatedAt || null,
+      sourceLabel,
+      refreshMessage: rawLive?.meta?.refreshMessage,
+      failures: rawLive?.meta?.failures || [],
+    },
+    platforms: platformSummaries,
+    docsMeta: ledger?.docsMeta?.length ? ledger.docsMeta : DEFAULT_DOCS_META,
+    stations: stationRows,
+    historyAlarms,
+    weMetering,
+    payments: ledger?.payments || [],
+  };
+}
+
+export async function ensureWindowsEmbeddedCollector(): Promise<{ ok: boolean; url: string; message: string }> {
+  try {
+    const { invoke } = await import("@tauri-apps/api/core");
+    return await invoke<{ ok: boolean; url: string; message: string }>("ensure_embedded_collector");
+  } catch (e: any) {
+    throw new Error(String(e?.message || e || "启动内置采集引擎失败"));
+  }
+}
+
+
+export async function bridgeHttpJson<T = any>(
+  method: "GET" | "POST",
+  url: string,
+  body?: unknown,
+  token?: string
+): Promise<{ ok: boolean; status: number; data: T }> {
+  const isTauri = typeof window !== "undefined" && Boolean((window as any).__TAURI_INTERNALS__);
+  if (isTauri) {
+    const { invoke } = await import("@tauri-apps/api/core");
+    const res = await invoke<{ status: number; ok: boolean; body: string }>("bridge_http", {
+      method,
+      url,
+      body: body !== undefined ? JSON.stringify(body) : null,
+      token: token || null,
+    });
+    let parsed: any = null;
+    try {
+      parsed = res.body ? JSON.parse(res.body) : {};
+    } catch {
+      parsed = { raw: res.body };
+    }
+    return { ok: res.ok, status: res.status, data: parsed as T };
+  }
+
+  const headers: Record<string, string> = { "Content-Type": "application/json" };
+  if (token) headers["X-Solar-Token"] = token;
+  const res = await fetch(url, {
+    method,
+    headers,
+    body: body !== undefined ? JSON.stringify(body) : undefined,
+    cache: "no-store",
+  });
+  let parsed: any = null;
+  try {
+    parsed = await res.json();
+  } catch {
+    parsed = {};
+  }
+  return { ok: res.ok, status: res.status, data: parsed as T };
+}
+
+export async function fetchBridgeHealth(baseUrl: string, token?: string): Promise<BridgeHealthInfo> {
+  const clean = baseUrl.trim().replace(/\/+$/, "");
+  const res = await bridgeHttpJson<BridgeHealthInfo>("GET", `${clean}/api/health`, undefined, token);
+  if (!res.ok) throw new Error(`采集引擎未就绪 (HTTP ${res.status})`);
+  return res.data;
+}
+
+export async function loadWorkbenchData(
+  settings: AppSettings,
+  runtimePlatform: RuntimePlatform
+): Promise<WorkbenchSnapshot> {
+  const ledger = loadCachedLedger();
+
+  // 1. 自建服务器或局域网共享地址模式
+  if (settings.mode === "custom-server" && settings.serverApiUrl.trim()) {
+    const base = settings.serverApiUrl.trim().replace(/\/+$/, "");
+    const res = await bridgeHttpJson<any>("GET", `${base}/api/snapshot`, undefined, settings.serverApiToken);
+    if (!res.ok) throw new Error(`局域网/服务器数据拉取失败 (HTTP ${res.status})`);
+    const raw = res.data;
+    saveCachedRawLive(raw);
+    const merged = raw.stations && raw.docsMeta ? (raw as WorkbenchSnapshot) : mergeRawSnapshotWithLedger(raw, ledger, "局域网 / 自建服务器同步");
+    saveCachedSnapshot(merged);
+    return merged;
+  }
+
+  // 2. Windows 桌面端：尝试读取内置本地采集引擎最新快照
+  if (runtimePlatform === "windows") {
+    try {
+      await ensureWindowsEmbeddedCollector();
+      const base = (settings.localBridgeUrl || "http://127.0.0.1:18787").trim().replace(/\/+$/, "");
+      const res = await bridgeHttpJson<any>("GET", `${base}/api/snapshot`);
+      if (res.ok) {
+        const raw = res.data;
+        saveCachedRawLive(raw);
+        const merged = mergeRawSnapshotWithLedger(raw, ledger, "Windows 本机内置直采");
+        saveCachedSnapshot(merged);
+        return merged;
+      }
+    } catch {
+      // 首次尚未采集，继续回退到缓存或演示数据
+    }
+  }
+
+  // 3. 本地缓存快照（含 Android 本机直采缓存）
+  const cachedRaw = loadCachedRawLive();
+  if (cachedRaw) {
+    const label = runtimePlatform === "android" ? "Android 手机本机直采" : "本机本地快照";
+    const merged = mergeRawSnapshotWithLedger(cachedRaw, ledger, label);
+    saveCachedSnapshot(merged);
+    return merged;
+  }
+
+  const cached = loadCachedSnapshot();
+  if (cached) return cached;
+
+  if (ledger) {
+    const merged = mergeRawSnapshotWithLedger(null, ledger, "本地导入台账（点击右上角即可本机直采）");
+    saveCachedSnapshot(merged);
+    return merged;
+  }
+
+  const demoRes = await fetch("./data/demo-snapshot.json", { cache: "no-store" });
+  const demo = (await demoRes.json()) as WorkbenchSnapshot;
+  demo.meta.sourceLabel =
+    runtimePlatform === "windows"
+      ? "演示数据（填好账号密码后点「一键本地直采」）"
+      : runtimePlatform === "android"
+      ? "演示数据（填好账号后点「手机本机直采」或卡片「内置浏览器直采」）"
+      : "演示数据（请在设置中配置局域网 Windows 地址或自建服务器）";
+  return demo;
+}
+
+/**
+ * Windows 内置采集引擎一键全平台采集（自动拉起内嵌 Node 引擎 + 同步本机凭据 + 实时轮询完成）
+ */
+export async function runWindowsEmbeddedCollection(
+  settings: AppSettings,
+  creds: Record<string, PlatformCredential>,
+  onProgress?: (msg: string) => void
+): Promise<WorkbenchSnapshot> {
+  onProgress?.("正在启动内置本地采集引擎…");
+  const status = await ensureWindowsEmbeddedCollector();
+  if (!status.ok) throw new Error(status.message || "内置采集引擎未能启动");
+
+  const base = (settings.localBridgeUrl || status.url || "http://127.0.0.1:18787").trim().replace(/\/+$/, "");
+
+  const activeCreds: Record<string, { username: string; password: string }> = {};
+  for (const [pid, c] of Object.entries(creds)) {
+    if (c.username || c.password) {
+      activeCreds[pid] = { username: c.username, password: c.password };
+    }
+  }
+  if (Object.keys(activeCreds).length === 0) {
+    throw new Error("请先在左下角「账号与设置」中输入或导入光伏平台账号和密码");
+  }
+
+  onProgress?.("正在同步本机账号至本地采集引擎…");
+  const syncRes = await bridgeHttpJson("POST", `${base}/api/credentials/sync`, { platforms: activeCreds });
+  if (!syncRes.ok) throw new Error(`同步本机账号失败 (HTTP ${syncRes.status})`);
+
+  onProgress?.("正在使用本机网络并发直采各光伏平台…");
+  const startRes = await bridgeHttpJson("POST", `${base}/api/refresh`, {});
+  if (!startRes.ok) throw new Error(`启动采集失败 (HTTP ${startRes.status})`);
+
+  // 轮询直到本轮采集完成（最长 180 秒）
+  const deadline = Date.now() + 180_000;
+  while (Date.now() < deadline) {
+    await new Promise((r) => setTimeout(r, 2000));
+    const health = await fetchBridgeHealth(base);
+    if (health.logs?.length) {
+      onProgress?.(`正在直采：${health.logs[health.logs.length - 1]}`);
+    }
+    if (!health.refreshing) {
+      if (health.lastError && !health.hasSnapshot) {
+        throw new Error(`采集失败：${health.lastError}`);
+      }
+      break;
+    }
+  }
+
+  const snapRes = await bridgeHttpJson<any>("GET", `${base}/api/snapshot`);
+  if (!snapRes.ok) throw new Error("本轮采集未生成有效快照，请检查账号密码或平台报错明细");
+  const raw = snapRes.data;
+  saveCachedRawLive(raw);
+
+  const ledger = loadCachedLedger();
+  const merged = mergeRawSnapshotWithLedger(raw, ledger, "Windows 本机内置直采");
+  saveCachedSnapshot(merged);
+  return merged;
+}
+
+/**
+ * Android 手机端独立直采（Rust 原生 HTTP 直连）
+ */
+export async function runAndroidNativeDirectCollect(
+  creds: Record<string, PlatformCredential>
+): Promise<WorkbenchSnapshot> {
+  const activeCreds: Record<string, { username: string; password: string }> = {};
+  for (const [pid, c] of Object.entries(creds)) {
+    if (c.username || c.password) {
+      activeCreds[pid] = { username: c.username, password: c.password };
+    }
+  }
+  if (Object.keys(activeCreds).length === 0) {
+    throw new Error("请先在设置中输入对应光伏平台的账号和密码");
+  }
+
+  const { invoke } = await import("@tauri-apps/api/core");
+  const result = await invoke<{
+    platforms: any[];
+    failures: Array<{ id: string; error: string; stage: string; durationMs: number }>;
+    refreshMessage: string;
+  }>("native_direct_collect", { credsJson: JSON.stringify(activeCreds) });
+
+  const prevRaw = loadCachedRawLive() || { meta: {}, platforms: [] };
+  const mergedPlatforms: any[] = Array.isArray(prevRaw.platforms) ? [...prevRaw.platforms] : [];
+  for (const p of result.platforms || []) {
+    const idx = mergedPlatforms.findIndex((x) => x.id === p.id);
+    const stamped = { ...p, lastUpdated: new Date().toISOString(), fetchStatus: "live" };
+    if (idx >= 0) mergedPlatforms[idx] = stamped;
+    else mergedPlatforms.push(stamped);
+  }
+
+  const nextRaw = {
+    ...prevRaw,
+    platforms: mergedPlatforms,
+    meta: {
+      ...(prevRaw.meta || {}),
+      lastRefreshAt: new Date().toISOString(),
+      refreshMessage: result.refreshMessage,
+      failures: result.failures || [],
+    },
+  };
+  saveCachedRawLive(nextRaw);
+
+  const ledger = loadCachedLedger();
+  const merged = mergeRawSnapshotWithLedger(nextRaw, ledger, "Android 手机本机直采");
+  saveCachedSnapshot(merged);
+  return merged;
+}
+
+/**
+ * 合并单平台抓取结果（用于 Android 内置浏览器直采回调）
+ */
+export function mergeSinglePlatformPayload(
+  platformId: string,
+  payload: any,
+  sourceLabel: string
+): WorkbenchSnapshot {
+  const prevRaw = loadCachedRawLive() || { meta: {}, platforms: [] };
+  const nextRaw = { ...prevRaw, meta: { ...(prevRaw.meta || {}) } };
+
+  if (platformId === "we-goodwe") {
+    nextRaw.wePlatform = payload;
+  } else {
+    const list: any[] = Array.isArray(prevRaw.platforms) ? [...prevRaw.platforms] : [];
+    const idx = list.findIndex((p) => p.id === platformId);
+    const stamped = { ...payload, id: platformId, fetchStatus: "live", lastUpdated: new Date().toISOString() };
+    if (idx >= 0) list[idx] = { ...list[idx], ...stamped };
+    else list.push(stamped);
+    nextRaw.platforms = list;
+  }
+
+  nextRaw.meta.lastRefreshAt = new Date().toISOString();
+  nextRaw.meta.failures = (nextRaw.meta.failures || []).filter((f: any) => f.id !== platformId);
+  saveCachedRawLive(nextRaw);
+
+  const ledger = loadCachedLedger();
+  const merged = mergeRawSnapshotWithLedger(nextRaw, ledger, sourceLabel);
+  saveCachedSnapshot(merged);
+  return merged;
+}
