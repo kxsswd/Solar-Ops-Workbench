@@ -1,0 +1,27 @@
+# Dependencies & builds
+node_modules/
+collector/node_modules/
+dist/
+src-tauri/target/
+src-tauri/gen/android/app/build/
+*.log
+
+# Sensitive credentials, sessions & local data (NEVER commit to Public repo)
+auth/
+collector/auth/
+collector/data/
+collector/tmp/
+credentials.json
+credentials.enc
+credentials.meta.json
+*.key
+*.keystore
+*.jks
+.env
+.env.*
+
+# OS & editor
+.DS_Store
+Thumbs.db
+.vscode/*
+!.vscode/extensions.json
