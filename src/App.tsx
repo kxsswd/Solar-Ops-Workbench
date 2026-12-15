@@ -4,6 +4,7 @@ import {
   Database,
   FolderArchive,
   Gauge,
+  Moon,
   Receipt,
   Settings,
   Sun,
@@ -77,6 +78,20 @@ export default function App() {
   const supportsLocalDocs = supportsLocalDocsLibrary();
 
   const [nav, setNav] = useState<NavKey>("overview");
+  const [theme, setTheme] = useState<"light" | "dark">(() => {
+    try {
+      return localStorage.getItem("solar_ops_theme_v1") === "dark" ? "dark" : "light";
+    } catch {
+      return "light";
+    }
+  });
+
+  useEffect(() => {
+    document.documentElement.dataset.theme = theme;
+    try {
+      localStorage.setItem("solar_ops_theme_v1", theme);
+    } catch {}
+  }, [theme]);
   const [settings, setSettings] = useState<AppSettings>(() => loadSettings());
   const [credentials, setCredentials] = useState<Record<string, PlatformCredential>>(() => loadLocalCredentials());
   const [ledger, setLedger] = useState<LedgerBundle | null>(() => loadCachedLedger());
@@ -273,7 +288,13 @@ export default function App() {
   };
 
   return (
-    <div className="min-h-screen flex flex-col md:flex-row bg-slate-50 text-slate-900">
+    <>
+      <div className="ambient-stage" aria-hidden="true">
+        <div className="ambient-orb ambient-orb-1" />
+        <div className="ambient-orb ambient-orb-2" />
+        <div className="ambient-orb ambient-orb-3" />
+      </div>
+      <div className="app-shell min-h-screen flex flex-col md:flex-row text-slate-900">
       {/* 桌面端左侧导航栏 */}
       <aside className="hidden md:flex md:w-60 lg:w-64 shrink-0 bg-white border-r border-slate-200/80 flex-col justify-between p-4 sticky top-0 h-screen">
         <div>
@@ -303,16 +324,45 @@ export default function App() {
           </nav>
         </div>
 
-        <button
-          onClick={() => setSettingsOpen(true)}
-          className="w-full flex items-center justify-between px-3 py-2.5 rounded-xl bg-slate-100 hover:bg-slate-200/80 text-slate-700 text-xs font-semibold transition"
-        >
-          <span className="inline-flex items-center gap-2">
-            <Settings className="w-4 h-4 text-teal-700" />
-            账号与本地设置
-          </span>
-          <span className="text-[10px] text-slate-400">本地直采</span>
-        </button>
+        <div className="space-y-2.5">
+          <div className="grid grid-cols-2 gap-1 p-1 rounded-xl bg-slate-100 border border-slate-200/70">
+            <button
+              type="button"
+              onClick={() => setTheme("light")}
+              className={`py-1.5 rounded-lg text-[11px] font-semibold inline-flex items-center justify-center gap-1 transition ${
+                theme === "light"
+                  ? "bg-teal-700 text-white shadow-xs"
+                  : "text-slate-600 hover:text-slate-900"
+              }`}
+            >
+              <Sun className="w-3.5 h-3.5" />
+              晨光玻璃
+            </button>
+            <button
+              type="button"
+              onClick={() => setTheme("dark")}
+              className={`py-1.5 rounded-lg text-[11px] font-semibold inline-flex items-center justify-center gap-1 transition ${
+                theme === "dark"
+                  ? "bg-teal-600 text-white shadow-xs"
+                  : "text-slate-600 hover:text-slate-900"
+              }`}
+            >
+              <Moon className="w-3.5 h-3.5" />
+              深海夜航
+            </button>
+          </div>
+
+          <button
+            onClick={() => setSettingsOpen(true)}
+            className="w-full flex items-center justify-between px-3 py-2.5 rounded-xl bg-slate-100 hover:bg-slate-200/80 text-slate-700 text-xs font-semibold transition"
+          >
+            <span className="inline-flex items-center gap-2">
+              <Settings className="w-4 h-4 text-teal-700" />
+              账号与本地设置
+            </span>
+            <span className="text-[10px] text-slate-400">本地直采</span>
+          </button>
+        </div>
       </aside>
 
       {/* 移动端顶部栏 */}
@@ -326,13 +376,24 @@ export default function App() {
             <div className="text-[10px] text-teal-700">{getPlatformBadgeLabel(runtimePlatform)}</div>
           </div>
         </div>
-        <button
-          onClick={() => setSettingsOpen(true)}
-          className="min-h-[40px] min-w-[40px] rounded-xl bg-slate-100 text-slate-700 flex items-center justify-center"
-          aria-label="设置"
-        >
-          <Settings className="w-4 h-4" />
-        </button>
+        <div className="flex items-center gap-1.5">
+          <button
+            type="button"
+            onClick={() => setTheme((t) => (t === "light" ? "dark" : "light"))}
+            className="min-h-[40px] min-w-[40px] rounded-xl bg-slate-100 text-slate-700 flex items-center justify-center"
+            aria-label="切换主题"
+            title={theme === "light" ? "切换至深海夜航" : "切换至晨光玻璃"}
+          >
+            {theme === "light" ? <Moon className="w-4 h-4" /> : <Sun className="w-4 h-4 text-amber-400" />}
+          </button>
+          <button
+            onClick={() => setSettingsOpen(true)}
+            className="min-h-[40px] min-w-[40px] rounded-xl bg-slate-100 text-slate-700 flex items-center justify-center"
+            aria-label="设置"
+          >
+            <Settings className="w-4 h-4" />
+          </button>
+        </div>
       </header>
 
       {/* 主内容区域 */}
@@ -500,6 +561,7 @@ export default function App() {
           {toast.msg}
         </div>
       )}
-    </div>
+      </div>
+    </>
   );
 }
