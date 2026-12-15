@@ -2,6 +2,7 @@ import React, { useEffect, useState } from "react";
 import {
   Copy,
   Download,
+  ExternalLink,
   Eye,
   EyeOff,
   KeyRound,
@@ -20,6 +21,9 @@ import {
   checkForAppUpdate,
   DEFAULT_UPDATE_REPO,
   DownloadProgress,
+  formatBytes,
+  formatSpeed,
+  openAcceleratedBrowserDownload,
   runPlatformUpdate,
   UpdateCheckResult,
 } from "../services/updaterService";
@@ -170,14 +174,33 @@ export const SettingsModal: React.FC<Props> = ({
     setUpdating(true);
     setDownloadProgress(null);
     try {
-      const msg = await runPlatformUpdate(runtimePlatform, updateInfo, (p) => {
-        setDownloadProgress(p);
-      });
+      const msg = await runPlatformUpdate(
+        runtimePlatform,
+        updateInfo,
+        (p) => {
+          setDownloadProgress(p);
+        },
+        formSettings.githubProxyPrefix
+      );
       onNotify(msg);
     } catch (e: any) {
       onNotify(e?.message || "更新失败，请稍后重试", true);
     } finally {
       setUpdating(false);
+    }
+  };
+
+  const handleBrowserAcceleratedDownload = async () => {
+    if (!updateInfo) return;
+    try {
+      const msg = await openAcceleratedBrowserDownload(
+        runtimePlatform,
+        updateInfo,
+        formSettings.githubProxyPrefix
+      );
+      onNotify(msg);
+    } catch (e: any) {
+      onNotify(e?.message || "打开加速下载链接失败", true);
     }
   };
 
@@ -465,23 +488,53 @@ export const SettingsModal: React.FC<Props> = ({
                   </button>
                 </div>
 
+                {(runtimePlatform === "windows" || runtimePlatform === "android") && (
+                  <div className="flex flex-col sm:flex-row sm:items-center gap-1.5 pt-0.5">
+                    <label className="text-[11px] text-slate-500 shrink-0">
+                      下载加速镜像（可选）：
+                    </label>
+                    <input
+                      value={formSettings.githubProxyPrefix || ""}
+                      onChange={(e) =>
+                        setFormSettings((s) => ({ ...s, githubProxyPrefix: e.target.value }))
+                      }
+                      placeholder="留空自动测速优选国内镜像 + 6线程分片加速"
+                      className="flex-1 text-[11px] bg-white border border-teal-200/80 rounded-lg px-2.5 py-1.5 text-slate-700 placeholder:text-slate-400"
+                    />
+                  </div>
+                )}
+
                 {updateInfo && updateInfo.has_update && (
                   <div className="bg-white rounded-lg p-3 border border-teal-200 space-y-2">
-                    <div className="flex items-center justify-between">
+                    <div className="flex flex-wrap items-center justify-between gap-2">
                       <span className="text-xs font-bold text-teal-800">发现新版本 v{updateInfo.latest_version}</span>
-                      <button
-                        type="button"
-                        disabled={updating}
-                        onClick={handleStartUpdate}
-                        className="px-3 py-1.5 rounded-lg bg-teal-700 hover:bg-teal-800 text-white text-xs font-semibold inline-flex items-center gap-1.5 disabled:opacity-50"
-                      >
-                        <Download className="w-3.5 h-3.5" />
-                        {updating
-                          ? "下载安装中…"
-                          : runtimePlatform === "ios-pwa" || runtimePlatform === "web"
-                          ? "立即刷新最新版"
-                          : "一键下载并安装"}
-                      </button>
+                      <div className="flex items-center gap-1.5">
+                        {(runtimePlatform === "windows" || runtimePlatform === "android") &&
+                          updateInfo.download_url && (
+                            <button
+                              type="button"
+                              onClick={handleBrowserAcceleratedDownload}
+                              className="px-2.5 py-1.5 rounded-lg bg-slate-100 hover:bg-slate-200 text-slate-700 text-xs font-medium inline-flex items-center gap-1"
+                              title="通过国内加速镜像交由系统浏览器或下载器下载"
+                            >
+                              <ExternalLink className="w-3.5 h-3.5" />
+                              浏览器加速下载
+                            </button>
+                          )}
+                        <button
+                          type="button"
+                          disabled={updating}
+                          onClick={handleStartUpdate}
+                          className="px-3 py-1.5 rounded-lg bg-teal-700 hover:bg-teal-800 text-white text-xs font-semibold inline-flex items-center gap-1.5 disabled:opacity-50"
+                        >
+                          <Download className="w-3.5 h-3.5" />
+                          {updating
+                            ? "加速下载中…"
+                            : runtimePlatform === "ios-pwa" || runtimePlatform === "web"
+                            ? "立即刷新最新版"
+                            : "一键加速下载并安装"}
+                        </button>
+                      </div>
                     </div>
                     {downloadProgress && (
                       <div className="space-y-1">
@@ -491,9 +544,19 @@ export const SettingsModal: React.FC<Props> = ({
                             style={{ width: `${downloadProgress.percent}%` }}
                           />
                         </div>
-                        <div className="text-[11px] text-slate-500 flex justify-between">
-                          <span>正在下载安装包…</span>
-                          <span>{downloadProgress.percent}%</span>
+                        <div className="text-[11px] text-slate-500 flex flex-wrap items-center justify-between gap-2">
+                          <span className="truncate">
+                            {downloadProgress.channel || "正在下载安装包…"}
+                            {formatSpeed(downloadProgress.speed_bps)
+                              ? ` · ${formatSpeed(downloadProgress.speed_bps)}`
+                              : ""}
+                          </span>
+                          <span className="font-mono shrink-0">
+                            {downloadProgress.total > 0
+                              ? `${formatBytes(downloadProgress.downloaded)} / ${formatBytes(downloadProgress.total)} · `
+                              : ""}
+                            {downloadProgress.percent}%
+                          </span>
                         </div>
                       </div>
                     )}
