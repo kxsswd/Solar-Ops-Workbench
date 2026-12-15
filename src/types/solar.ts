@@ -1,6 +1,6 @@
 export type RuntimePlatform = "windows" | "android" | "ios-pwa" | "web";
 
-export type DataSourceMode = "hybrid-b" | "custom-server" | "demo";
+export type DataSourceMode = "local-direct" | "hybrid-b" | "custom-server" | "demo";
 
 export type StationStatus = "offline" | "warning" | "standby" | "normal" | "unmonitored";
 
@@ -230,6 +230,8 @@ export interface AppSettings {
   serverApiToken: string;
   // Windows 专属本地资料库路径
   localDocsRoot: string;
+  // Windows 自动后台定时直采间隔（分钟，0 为关闭）
+  autoRefreshMinutes?: number;
 }
 
 export interface EncryptedEnvelope {

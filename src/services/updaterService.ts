@@ -1,136 +1,165 @@
-import { detectRuntimePlatform, isTauriRuntime } from "../utils/platform";
+import { RuntimePlatform } from "../types/solar";
 
-export const APP_VERSION = "1.0.1";
+export const APP_VERSION = "2.0.0";
+export const DEFAULT_UPDATE_REPO = "kxsswd/Solar-Ops-Workbench";
 
-declare global {
-  interface Window {
-    NativeAndroidInstaller?: {
-      canInstall?: () => boolean;
-      requestInstallPermission?: () => string;
-      installApk?: (apkPath: string) => string;
-    };
-  }
-}
-
-export interface UpdateCheckInfo {
-  version: string;
+export interface UpdateCheckResult {
+  has_update: boolean;
   current_version: string;
-  notes: string;
+  latest_version: string;
   release_url: string;
-  windows_exe: string;
-  android_apk: string;
+  download_url: string;
+  asset_name: string;
+  notes: string;
 }
 
-export function isNewerSemver(remote: string, local: string): boolean {
-  const a = String(remote).replace(/^v/i, "").split(".").map(Number);
-  const b = String(local).replace(/^v/i, "").split(".").map(Number);
-  for (let i = 0; i < Math.max(a.length, b.length); i++) {
-    const x = a[i] || 0;
-    const y = b[i] || 0;
-    if (x > y) return true;
-    if (x < y) return false;
+export interface DownloadProgress {
+  downloaded: number;
+  total: number;
+  percent: number;
+}
+
+function compareSemver(a: string, b: string): number {
+  const pa = a.replace(/^[vV]/, "").split(".").map((n) => parseInt(n, 10) || 0);
+  const pb = b.replace(/^[vV]/, "").split(".").map((n) => parseInt(n, 10) || 0);
+  const len = Math.max(pa.length, pb.length);
+  for (let i = 0; i < len; i++) {
+    const va = pa[i] || 0;
+    const vb = pb[i] || 0;
+    if (va > vb) return 1;
+    if (va < vb) return -1;
   }
-  return false;
+  return 0;
 }
 
 export async function checkForAppUpdate(
-  repoFullName: string
-): Promise<{ hasNew: boolean; remoteVer: string; info: UpdateCheckInfo }> {
-  const repo = repoFullName.trim() || "kxsswd/Solar-Ops-Workbench";
-  const fallbackVersionUrl = "./version.json";
-  let info: UpdateCheckInfo | null = null;
+  platform: RuntimePlatform,
+  repo = DEFAULT_UPDATE_REPO
+): Promise<UpdateCheckResult> {
+  const cleanRepo = repo.trim() || DEFAULT_UPDATE_REPO;
 
-  if (isTauriRuntime()) {
-    const { invoke } = await import("@tauri-apps/api/core");
-    const owner = repo.split("/")[0] || "kxsswd";
-    const name = repo.split("/")[1] || "Solar-Ops-Workbench";
-    const pagesVersionUrl = `https://${owner}.github.io/${name}/version.json`;
-    info = await invoke<UpdateCheckInfo>("check_app_update", {
-      repo,
-      fallbackVersionUrl: pagesVersionUrl,
-    });
-  } else {
-    const res = await fetch(`${fallbackVersionUrl}?t=${Date.now()}`, { cache: "no-store" });
-    if (res.ok) {
-      info = (await res.json()) as UpdateCheckInfo;
+  if (platform === "windows" || platform === "android") {
+    try {
+      const { invoke } = await import("@tauri-apps/api/core");
+      return await invoke<UpdateCheckResult>("check_app_update", {
+        repo: cleanRepo,
+        currentVersion: APP_VERSION,
+        platform,
+      });
+    } catch {
+      // Fallback to browser fetch if Rust check fails
     }
   }
 
-  if (!info || !info.version) {
-    throw new Error("未获取到云端版本清单，请确认网络或 GitHub 仓库名配置");
+  try {
+    const res = await fetch(`https://api.github.com/repos/${cleanRepo}/releases/latest`, {
+      headers: { Accept: "application/vnd.github+json" },
+      cache: "no-store",
+    });
+    if (res.ok) {
+      const data = await res.json();
+      const latest = String(data.tag_name || APP_VERSION).replace(/^[vV]/, "");
+      const assets: any[] = Array.isArray(data.assets) ? data.assets : [];
+      const wantedExt = platform === "windows" ? ".exe" : platform === "android" ? ".apk" : "";
+      const hit = wantedExt
+        ? assets.find((a) => String(a.name || "").toLowerCase().endsWith(wantedExt))
+        : null;
+      return {
+        has_update: compareSemver(latest, APP_VERSION) > 0,
+        current_version: APP_VERSION,
+        latest_version: latest,
+        release_url: data.html_url || `https://github.com/${cleanRepo}/releases`,
+        download_url: hit?.browser_download_url || "",
+        asset_name: hit?.name || "",
+        notes: data.body || "",
+      };
+    }
+  } catch {
+    // Fallback to static version.json
   }
-  const remoteVer = String(info.version).replace(/^v/i, "");
-  return {
-    hasNew: isNewerSemver(remoteVer, APP_VERSION),
-    remoteVer,
-    info,
-  };
+
+  const fallbackRes = await fetch(`./version.json?t=${Date.now()}`, { cache: "no-store" });
+  if (fallbackRes.ok) {
+    const vf = await fallbackRes.json();
+    const latest = String(vf.version || APP_VERSION).replace(/^[vV]/, "");
+    return {
+      has_update: compareSemver(latest, APP_VERSION) > 0,
+      current_version: APP_VERSION,
+      latest_version: latest,
+      release_url: `https://github.com/${cleanRepo}/releases`,
+      download_url: "",
+      asset_name: "",
+      notes: vf.notes || "",
+    };
+  }
+
+  throw new Error("检查更新失败，请检查网络连接");
 }
 
-export async function installAppUpdate(
-  info: UpdateCheckInfo,
-  onProgress?: (pct: number) => void
+export async function runPlatformUpdate(
+  platform: RuntimePlatform,
+  info: UpdateCheckResult,
+  onProgress?: (p: DownloadProgress) => void
 ): Promise<string> {
-  const platform = detectRuntimePlatform();
-  const remoteVer = String(info.version || "latest").replace(/^v/i, "");
-
-  if (platform === "windows" && isTauriRuntime()) {
-    if (!info.windows_exe) throw new Error("最新 Release 中未找到 Windows (.exe) 安装包");
-    const { invoke } = await import("@tauri-apps/api/core");
-    const { listen } = await import("@tauri-apps/api/event");
-    const unlisten = await listen<{ percent: number }>("update-download-progress", (ev) => {
-      onProgress?.(Number(ev.payload?.percent || 0));
-    });
-    try {
-      await invoke("download_and_run_windows_installer", {
-        url: info.windows_exe,
-        version: remoteVer,
-      });
-      return "正在启动新版 Windows 安装程序…";
-    } finally {
-      unlisten();
-    }
-  }
-
-  if (platform === "android" && isTauriRuntime()) {
-    if (!info.android_apk) throw new Error("最新 Release 中未找到 Android (.apk) 安装包");
-    const { invoke } = await import("@tauri-apps/api/core");
-    const { listen } = await import("@tauri-apps/api/event");
-    const unlisten = await listen<{ percent: number }>("update-download-progress", (ev) => {
-      onProgress?.(Number(ev.payload?.percent || 0));
-    });
-    try {
-      const savedPath = await invoke<string>("download_android_apk_in_app", {
-        url: info.android_apk,
-        version: remoteVer,
-      });
-      const bridge = window.NativeAndroidInstaller;
-      if (bridge?.installApk) {
-        const res = String(bridge.installApk(savedPath) || "");
-        if (res === "LAUNCHED") return "已下载完成并自动拉起安卓系统安装界面";
-        if (res === "NEED_PERMISSION") return "请在系统设置中开启「允许安装未知应用」后再次点击安装";
-        return res;
-      }
-      return `APK 已下载至：${savedPath}`;
-    } finally {
-      unlisten();
-    }
-  }
-
-  // iOS 免签网页版（PWA）：清空缓存与 Service Worker 并强制刷新
-  try {
+  if (platform === "ios-pwa" || platform === "web") {
     if ("caches" in window) {
-      const keys = await caches.keys();
-      await Promise.all(keys.map((k) => caches.delete(k)));
+      const names = await caches.keys();
+      await Promise.all(names.map((n) => caches.delete(n)));
     }
     if ("serviceWorker" in navigator) {
       const regs = await navigator.serviceWorker.getRegistrations();
       await Promise.all(regs.map((r) => r.unregister()));
     }
-  } catch {
-    // ignore
+    const u = new URL(window.location.href);
+    u.searchParams.set("v_refresh", String(Date.now()));
+    window.location.replace(u.toString());
+    return "正在清理缓存并刷新最新版…";
   }
-  const sep = location.href.includes("?") ? "&" : "?";
-  location.replace(location.href.replace(/[?&]v_refresh=\d+/g, "") + sep + "v_refresh=" + Date.now());
-  return "正在刷新至最新网页版…";
+
+  const { invoke } = await import("@tauri-apps/api/core");
+  const { listen } = await import("@tauri-apps/api/event");
+  let unlisten: (() => void) | null = null;
+  if (onProgress) {
+    unlisten = await listen<DownloadProgress>("update-download-progress", (ev) => {
+      onProgress(ev.payload);
+    });
+  }
+
+  try {
+    if (platform === "windows") {
+      if (!info.download_url) {
+        await invoke("open_external_url", { url: info.release_url });
+        return "已打开 GitHub Releases 下载页面";
+      }
+      await invoke<string>("download_and_run_windows_installer", {
+        url: info.download_url,
+        filename: info.asset_name || `SolarOpsWorkbench-${info.latest_version}.exe`,
+      });
+      return "新版安装包已下载完成并自动拉起安装向导";
+    }
+
+    if (platform === "android") {
+      if (!info.download_url) {
+        await invoke("open_external_url", { url: info.release_url });
+        return "已打开 GitHub Releases 下载页面";
+      }
+      const apkPath = await invoke<string>("download_android_apk_in_app", {
+        url: info.download_url,
+        filename: info.asset_name || `solar-ops-workbench-${info.latest_version}.apk`,
+      });
+      const nativeInstaller = (window as any).NativeAndroidInstaller;
+      if (nativeInstaller && typeof nativeInstaller.installApk === "function") {
+        const res = nativeInstaller.installApk(apkPath);
+        if (res === "OK") return "APK 已下载完成，正在拉起系统安装界面…";
+        if (res === "NEED_PERMISSION") return "请在系统设置中允许「安装未知应用」后再次点击更新";
+        throw new Error(String(res).replace(/^ERR:/, ""));
+      }
+      await invoke("open_external_url", { url: info.download_url });
+      return "APK 下载完成，已打开系统下载链接";
+    }
+
+    return "无需更新";
+  } finally {
+    if (unlisten) unlisten();
+  }
 }

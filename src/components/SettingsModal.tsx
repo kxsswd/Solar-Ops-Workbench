@@ -1,43 +1,83 @@
-import React, { useState } from "react";
-import { Copy, Download, Eye, EyeOff, KeyRound, Lock, RefreshCw, Save, Server, ShieldAlert, Trash2, X } from "lucide-react";
+import React, { useEffect, useState } from "react";
+import {
+  Copy,
+  Download,
+  Eye,
+  EyeOff,
+  KeyRound,
+  RefreshCw,
+  Save,
+  Server,
+  Trash2,
+  Upload,
+  Wifi,
+  X,
+} from "lucide-react";
 import { PV_PLATFORMS } from "../data/platforms";
-import { APP_VERSION, checkForAppUpdate, installAppUpdate, UpdateCheckInfo } from "../services/updaterService";
-import { AppSettings, PlatformCredential } from "../types/solar";
+import { BridgeHealthInfo, fetchBridgeHealth } from "../services/dataService";
+import {
+  APP_VERSION,
+  checkForAppUpdate,
+  DEFAULT_UPDATE_REPO,
+  DownloadProgress,
+  runPlatformUpdate,
+  UpdateCheckResult,
+} from "../services/updaterService";
+import { AppSettings, PlatformCredential, RuntimePlatform } from "../types/solar";
+import { loadCachedRawLive, saveCachedRawLive } from "../utils/storage";
 
 interface Props {
   open: boolean;
+  runtimePlatform: RuntimePlatform;
   settings: AppSettings;
   credentials: Record<string, PlatformCredential>;
   onClose: () => void;
-  onSaveSettings: (next: AppSettings) => void;
-  onSaveCredentials: (next: Record<string, PlatformCredential>) => void;
-  onClearCache: () => void;
+  onSaveSettings: (s: AppSettings) => void;
+  onSaveCredentials: (c: Record<string, PlatformCredential>) => void;
+  onClearCaches: () => void;
+  onImportOfflineSnapshot: () => void;
   onNotify: (msg: string, isError?: boolean) => void;
 }
 
 export const SettingsModal: React.FC<Props> = ({
   open,
+  runtimePlatform,
   settings,
   credentials,
   onClose,
   onSaveSettings,
   onSaveCredentials,
-  onClearCache,
+  onClearCaches,
+  onImportOfflineSnapshot,
   onNotify,
 }) => {
-  const [tab, setTab] = useState<"sync" | "accounts">("accounts");
-  const [draft, setDraft] = useState<AppSettings>(settings);
-  const [credDraft, setCredDraft] = useState<Record<string, PlatformCredential>>(credentials);
+  const [tab, setTab] = useState<"creds" | "sync">("creds");
+  const [formSettings, setFormSettings] = useState<AppSettings>(settings);
+  const [formCreds, setFormCreds] = useState<Record<string, PlatformCredential>>(credentials);
   const [showPwd, setShowPwd] = useState<Record<string, boolean>>({});
-  const [checkingUpd, setCheckingUpd] = useState(false);
-  const [installingUpd, setInstallingUpd] = useState(false);
-  const [downloadPct, setDownloadPct] = useState<number>(0);
-  const [updateInfo, setUpdateInfo] = useState<{ remoteVer: string; info: UpdateCheckInfo } | null>(null);
+  const [bridgeHealth, setBridgeHealth] = useState<BridgeHealthInfo | null>(null);
+
+  // 软件版本更新状态（GitHub 仅用于编译发布与更新检查）
+  const [checkingUpdate, setCheckingUpdate] = useState(false);
+  const [updating, setUpdating] = useState(false);
+  const [updateInfo, setUpdateInfo] = useState<UpdateCheckResult | null>(null);
+  const [downloadProgress, setDownloadProgress] = useState<DownloadProgress | null>(null);
+
+  useEffect(() => {
+    if (!open) return;
+    setFormSettings(settings);
+    setFormCreds(credentials);
+    if (runtimePlatform === "windows") {
+      fetchBridgeHealth(settings.localBridgeUrl || "http://127.0.0.1:8787")
+        .then(setBridgeHealth)
+        .catch(() => setBridgeHealth(null));
+    }
+  }, [open, settings, credentials, runtimePlatform]);
 
   if (!open) return null;
 
   const updateCred = (pid: string, field: "username" | "password", val: string) => {
-    setCredDraft((prev) => ({
+    setFormCreds((prev) => ({
       ...prev,
       [pid]: {
         username: prev[pid]?.username || "",
@@ -47,138 +87,152 @@ export const SettingsModal: React.FC<Props> = ({
     }));
   };
 
-  const handleSaveAll = () => {
-    onSaveSettings(draft);
-    onSaveCredentials(credDraft);
-    onNotify("配置与平台账号已保存在当前设备本地（不会上传至公开代码库）。");
+  const handleSave = () => {
+    onSaveSettings(formSettings);
+    onSaveCredentials(formCreds);
+    onNotify("账号与本地配置已保存（100% 仅存本机，不上传 GitHub）");
     onClose();
   };
 
-  const handleCopySecretsJson = async () => {
-    const clean: Record<string, { username: string; password: string }> = {};
-    for (const p of PV_PLATFORMS) {
-      const c = credDraft[p.id];
-      if (c?.username || c?.password) {
-        clean[p.id] = { username: c.username || "", password: c.password || "" };
+  const handleExportSnapshot = () => {
+    const raw = loadCachedRawLive();
+    if (!raw) {
+      onNotify("当前尚无本地快照可导出，请先执行一次采集", true);
+      return;
+    }
+    const blob = new Blob([JSON.stringify(raw, null, 2)], { type: "application/json" });
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement("a");
+    a.href = url;
+    a.download = `solar-snapshot-${new Date().toISOString().slice(0, 10)}.json`;
+    a.click();
+    URL.revokeObjectURL(url);
+    onNotify("已导出本地快照 JSON，可发给手机端离线导入查看");
+  };
+
+  const handleImportSnapshotFile = (e: React.ChangeEvent<HTMLInputElement>) => {
+    const file = e.target.files?.[0];
+    if (!file) return;
+    const reader = new FileReader();
+    reader.onload = () => {
+      try {
+        const parsed = JSON.parse(String(reader.result || "{}"));
+        saveCachedRawLive(parsed);
+        onImportOfflineSnapshot();
+        onNotify("离线快照导入成功，已刷新页面数据");
+      } catch {
+        onNotify("快照文件格式无效，请选择导出的 JSON 文件", true);
       }
-    }
-    try {
-      await navigator.clipboard.writeText(JSON.stringify(clean, null, 2));
-      onNotify("已复制 JSON，可直接粘贴至 GitHub 仓库 Settings → Secrets → SOLAR_CREDENTIALS_JSON。");
-    } catch {
-      onNotify("复制失败，请手动授权剪贴板权限", true);
-    }
+    };
+    reader.readAsText(file);
   };
 
   const handleCheckUpdate = async () => {
-    setCheckingUpd(true);
+    setCheckingUpdate(true);
+    setUpdateInfo(null);
     try {
-      const repo = draft.githubOwner && draft.githubRepo
-        ? `${draft.githubOwner}/${draft.githubRepo}`
-        : "kxsswd/Solar-Ops-Workbench";
-      const res = await checkForAppUpdate(repo);
-      if (res.hasNew) {
-        setUpdateInfo({ remoteVer: res.remoteVer, info: res.info });
-        onNotify(`发现新版本 v${res.remoteVer}，可直接点击「一键升级」。`);
+      const info = await checkForAppUpdate(runtimePlatform, DEFAULT_UPDATE_REPO);
+      setUpdateInfo(info);
+      if (!info.has_update) {
+        onNotify(`当前已是最新版本 v${APP_VERSION}`);
       } else {
-        setUpdateInfo(null);
-        onNotify(`当前 v${APP_VERSION} 已是最新版本。`);
+        onNotify(`发现新版本 v${info.latest_version}，可点击一键更新`);
       }
     } catch (e: any) {
-      onNotify(e?.message || "检查更新失败", true);
+      onNotify(e?.message || "检查更新失败，请检查网络连接", true);
     } finally {
-      setCheckingUpd(false);
+      setCheckingUpdate(false);
     }
   };
 
-  const handleInstallUpdate = async () => {
+  const handleStartUpdate = async () => {
     if (!updateInfo) return;
-    setInstallingUpd(true);
-    setDownloadPct(0);
+    setUpdating(true);
+    setDownloadProgress(null);
     try {
-      const msg = await installAppUpdate(updateInfo.info, (pct) => setDownloadPct(pct));
+      const msg = await runPlatformUpdate(runtimePlatform, updateInfo, (p) => {
+        setDownloadProgress(p);
+      });
       onNotify(msg);
     } catch (e: any) {
-      onNotify(e?.message || "升级失败", true);
+      onNotify(e?.message || "更新失败，请稍后重试", true);
     } finally {
-      setInstallingUpd(false);
+      setUpdating(false);
     }
   };
 
   return (
-    <div className="fixed inset-0 z-50 flex items-center justify-center p-3 sm:p-4 bg-slate-900/45 backdrop-blur-[2px]" onClick={onClose}>
-      <div
-        className="w-full max-w-2xl max-h-[90vh] bg-white rounded-2xl shadow-2xl border border-slate-200 flex flex-col overflow-hidden"
-        onClick={(e) => e.stopPropagation()}
-      >
-        <div className="p-4 border-b border-slate-200 flex items-center justify-between">
+    <div className="fixed inset-0 z-50 bg-slate-900/50 backdrop-blur-xs flex items-center justify-center p-3 sm:p-4">
+      <div className="bg-white w-full max-w-2xl rounded-2xl shadow-2xl border border-slate-200 max-h-[90vh] flex flex-col overflow-hidden">
+        <div className="px-5 py-4 border-b border-slate-100 flex items-center justify-between">
           <div>
-            <h2 className="text-base font-bold text-slate-900">工作台设置与本地账号中心</h2>
-            <p className="text-xs text-slate-500">当前版本 v{APP_VERSION} · 所有账号密码与口令仅存当前设备本地</p>
+            <h3 className="text-base font-bold text-slate-900">工作台设置与本地账号中心</h3>
+            <p className="text-xs text-slate-500 mt-0.5">
+              当前版本 v{APP_VERSION} · 所有账号密码与电站数据仅存本机，GitHub 不参与运行
+            </p>
           </div>
           <button onClick={onClose} className="p-2 rounded-xl hover:bg-slate-100 text-slate-500">
             <X className="w-5 h-5" />
           </button>
         </div>
 
-        <div className="px-4 pt-2 border-b border-slate-200 flex gap-2">
+        <div className="px-5 pt-3 border-b border-slate-100 flex gap-2">
           <button
-            onClick={() => setTab("accounts")}
+            onClick={() => setTab("creds")}
             className={`px-3 py-2 text-xs font-semibold border-b-2 transition inline-flex items-center gap-1.5 ${
-              tab === "accounts" ? "border-teal-700 text-teal-700" : "border-transparent text-slate-500"
+              tab === "creds" ? "border-teal-700 text-teal-800" : "border-transparent text-slate-500 hover:text-slate-700"
             }`}
           >
             <KeyRound className="w-3.5 h-3.5" />
-            光伏平台账号密码（本地保存）
+            光伏平台账号密码（仅存本机）
           </button>
           <button
             onClick={() => setTab("sync")}
             className={`px-3 py-2 text-xs font-semibold border-b-2 transition inline-flex items-center gap-1.5 ${
-              tab === "sync" ? "border-teal-700 text-teal-700" : "border-transparent text-slate-500"
+              tab === "sync" ? "border-teal-700 text-teal-800" : "border-transparent text-slate-500 hover:text-slate-700"
             }`}
           >
             <Server className="w-3.5 h-3.5" />
-            数据源、同步与版本更新
+            本地采集、局域网共享与更新
           </button>
         </div>
 
-        <div className="flex-1 overflow-y-auto p-4 space-y-4">
-          {tab === "accounts" && (
+        <div className="p-5 overflow-y-auto flex-1 space-y-4">
+          {tab === "creds" ? (
             <>
-              <div className="bg-amber-50 border border-amber-200 rounded-xl p-3 flex items-start gap-2.5 text-xs text-amber-900">
-                <ShieldAlert className="w-4 h-4 text-amber-600 shrink-0 mt-0.5" />
-                <div>
-                  本仓库为 <strong>Public 公开仓库</strong>，代码内不含任何预设账号密码。下方录入的 9 平台凭据仅存于当前设备本地；如需开启 GitHub Actions 云端定时采集，可点击下方按钮复制为 JSON 后填入 GitHub Secrets。
-                </div>
+              <div className="bg-teal-50/70 border border-teal-200/80 rounded-xl p-3 text-xs text-teal-900">
+                在这里填入各光伏平台账号密码并点击右下角「保存到本机」后，回到运行巡检页点击
+                <strong>{runtimePlatform === "windows" ? "「一键本地直采」" : "「手机一键直采」或「内置浏览器直采」"}</strong>
+                即可由软件直接拉取数据，无需配置任何 GitHub Secret。
               </div>
 
               <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
                 {PV_PLATFORMS.map((p) => {
-                  const val = credDraft[p.id] || { username: "", password: "" };
+                  const cred = formCreds[p.id] || { username: "", password: "" };
                   const visible = Boolean(showPwd[p.id]);
                   return (
-                    <div key={p.id} className="border border-slate-200 rounded-xl p-3 space-y-2 bg-slate-50/60">
+                    <div key={p.id} className="border border-slate-200 rounded-xl p-3 bg-slate-50/50 space-y-2">
                       <div className="flex items-center justify-between">
-                        <div className="flex items-center gap-2">
-                          <span className="w-2.5 h-2.5 rounded-full" style={{ backgroundColor: p.color }} />
-                          <span className="text-xs font-bold text-slate-800">{p.name}</span>
-                        </div>
-                        <span className="text-[10px] text-slate-400">{p.needsCaptcha ? "验证码平台" : "直连"}</span>
+                        <span className="text-xs font-semibold text-slate-800 inline-flex items-center gap-1.5">
+                          <span className="w-2 h-2 rounded-full" style={{ backgroundColor: p.color }} />
+                          {p.name}
+                        </span>
+                        <span className="text-[10px] text-slate-400">{p.needsCaptcha ? "验证码平台" : "直连平台"}</span>
                       </div>
                       <input
                         type="text"
-                        placeholder="输入登录账号 / 手机号"
-                        value={val.username}
+                        placeholder="账号 / 手机号"
+                        value={cred.username}
                         onChange={(e) => updateCred(p.id, "username", e.target.value)}
-                        className="w-full px-2.5 py-1.5 text-xs bg-white border border-slate-200 rounded-lg"
+                        className="w-full text-xs bg-white border border-slate-200 rounded-lg px-2.5 py-2 focus:outline-none focus:ring-2 focus:ring-teal-500"
                       />
                       <div className="relative">
                         <input
                           type={visible ? "text" : "password"}
-                          placeholder="输入登录密码（仅本地保存）"
-                          value={val.password}
+                          placeholder="密码（仅存本机）"
+                          value={cred.password}
                           onChange={(e) => updateCred(p.id, "password", e.target.value)}
-                          className="w-full pl-2.5 pr-8 py-1.5 text-xs bg-white border border-slate-200 rounded-lg"
+                          className="w-full text-xs bg-white border border-slate-200 rounded-lg px-2.5 py-2 pr-8 focus:outline-none focus:ring-2 focus:ring-teal-500"
                         />
                         <button
                           type="button"
@@ -192,209 +246,234 @@ export const SettingsModal: React.FC<Props> = ({
                   );
                 })}
               </div>
-
-              <button
-                type="button"
-                onClick={handleCopySecretsJson}
-                className="w-full py-2.5 rounded-xl border border-teal-200 bg-teal-50/70 hover:bg-teal-100/70 text-teal-800 text-xs font-semibold inline-flex items-center justify-center gap-1.5"
-              >
-                <Copy className="w-3.5 h-3.5" />
-                一键复制为 GitHub Secret（SOLAR_CREDENTIALS_JSON）
-              </button>
             </>
-          )}
+          ) : (
+            <div className="space-y-4">
+              {/* 数据源切换 */}
+              <div>
+                <label className="text-xs font-semibold text-slate-700 block mb-1.5">数据采集与同步模式</label>
+                <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
+                  <button
+                    type="button"
+                    onClick={() => setFormSettings((s) => ({ ...s, mode: "local-direct" }))}
+                    className={`p-3 rounded-xl border text-left transition ${
+                      formSettings.mode !== "custom-server"
+                        ? "border-teal-600 bg-teal-50/60"
+                        : "border-slate-200 hover:bg-slate-50"
+                    }`}
+                  >
+                    <div className="text-xs font-bold text-slate-900">软件本机独立直采（推荐）</div>
+                    <div className="text-[11px] text-slate-500 mt-1">
+                      Windows 内嵌采集引擎开箱即采；Android 手机支持原生直连 + 内置浏览器直采。
+                    </div>
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setFormSettings((s) => ({ ...s, mode: "custom-server" }))}
+                    className={`p-3 rounded-xl border text-left transition ${
+                      formSettings.mode === "custom-server"
+                        ? "border-teal-600 bg-teal-50/60"
+                        : "border-slate-200 hover:bg-slate-50"
+                    }`}
+                  >
+                    <div className="text-xs font-bold text-slate-900">连接局域网电脑 / 自建服务器</div>
+                    <div className="text-[11px] text-slate-500 mt-1">
+                      适合 iOS 免签网页版或手机外网同步，直接读取 Windows 局域网或自建国内服务器接口。
+                    </div>
+                  </button>
+                </div>
+              </div>
 
-          {tab === "sync" && (
-            <div className="space-y-4 text-xs">
-              {/* 三端应用内更新卡片 */}
-              <div className="bg-teal-50/70 border border-teal-200 rounded-xl p-3.5 space-y-2.5">
+              {/* Windows 内置采集引擎与局域网共享信息 */}
+              {runtimePlatform === "windows" && (
+                <div className="p-3.5 rounded-xl bg-slate-50 border border-slate-200 space-y-3">
+                  <div className="flex items-center justify-between">
+                    <div className="text-xs font-semibold text-slate-800 inline-flex items-center gap-1.5">
+                      <Wifi className="w-3.5 h-3.5 text-teal-700" />
+                      Windows 内置采集引擎与局域网共享
+                    </div>
+                    <span
+                      className={`text-[10px] px-2 py-0.5 rounded-full font-semibold ${
+                        bridgeHealth?.ok ? "bg-emerald-100 text-emerald-700" : "bg-slate-200 text-slate-600"
+                      }`}
+                    >
+                      {bridgeHealth?.ok ? "引擎运行中" : "按需自动启动"}
+                    </span>
+                  </div>
+                  {bridgeHealth?.browserDetected && (
+                    <div className="text-[11px] text-slate-500">
+                      已自动识别本机浏览器：{bridgeHealth.browserDetected}
+                    </div>
+                  )}
+                  <div className="flex items-center justify-between gap-2">
+                    <label className="text-xs text-slate-600">后台自动定时巡检间隔</label>
+                    <select
+                      value={formSettings.autoRefreshMinutes || 0}
+                      onChange={(e) =>
+                        setFormSettings((s) => ({ ...s, autoRefreshMinutes: Number(e.target.value) || 0 }))
+                      }
+                      className="text-xs bg-white border border-slate-200 rounded-lg px-2.5 py-1.5"
+                    >
+                      <option value={0}>关闭（仅手动点击采集）</option>
+                      <option value={15}>每 15 分钟自动采集</option>
+                      <option value={30}>每 30 分钟自动采集</option>
+                      <option value={60}>每 60 分钟自动采集</option>
+                    </select>
+                  </div>
+                  {bridgeHealth?.lanUrls && bridgeHealth.lanUrls.length > 0 && (
+                    <div className="space-y-1.5">
+                      <div className="text-[11px] text-slate-500">
+                        同 Wi-Fi 下，iOS 免签网页版或安卓手机可填写以下地址同步本机数据：
+                      </div>
+                      {bridgeHealth.lanUrls.map((u) => (
+                        <div key={u} className="flex items-center justify-between bg-white border border-slate-200 rounded-lg px-2.5 py-1.5">
+                          <span className="text-xs font-mono text-slate-800">{u}</span>
+                          <button
+                            type="button"
+                            onClick={() => {
+                              navigator.clipboard.writeText(u);
+                              onNotify(`已复制局域网地址：${u}`);
+                            }}
+                            className="text-[11px] text-teal-700 hover:underline inline-flex items-center gap-1"
+                          >
+                            <Copy className="w-3 h-3" /> 复制
+                          </button>
+                        </div>
+                      ))}
+                    </div>
+                  )}
+                </div>
+              )}
+
+              {/* 局域网 / 自建服务器地址配置 */}
+              {formSettings.mode === "custom-server" && (
+                <div className="space-y-2.5 p-3.5 rounded-xl bg-slate-50 border border-slate-200">
+                  <div>
+                    <label className="text-[11px] text-slate-500 block mb-1">
+                      Windows 局域网地址或自建服务器 API 地址
+                    </label>
+                    <input
+                      value={formSettings.serverApiUrl}
+                      onChange={(e) => setFormSettings((s) => ({ ...s, serverApiUrl: e.target.value }))}
+                      placeholder="例如：http://192.168.1.100:8787 或 https://solar.yourdomain.com"
+                      className="w-full text-xs bg-white border border-slate-200 rounded-lg px-2.5 py-2"
+                    />
+                  </div>
+                  <div>
+                    <label className="text-[11px] text-slate-500 block mb-1">访问令牌 Token（可选）</label>
+                    <input
+                      type="password"
+                      value={formSettings.serverApiToken}
+                      onChange={(e) => setFormSettings((s) => ({ ...s, serverApiToken: e.target.value }))}
+                      placeholder="仅自建服务器启用鉴权时填写"
+                      className="w-full text-xs bg-white border border-slate-200 rounded-lg px-2.5 py-2"
+                    />
+                  </div>
+                </div>
+              )}
+
+              {/* 离线快照导出/导入 */}
+              <div className="flex flex-wrap gap-2">
+                <button
+                  type="button"
+                  onClick={handleExportSnapshot}
+                  className="px-3 py-2 rounded-xl bg-slate-100 hover:bg-slate-200 text-slate-700 text-xs font-medium inline-flex items-center gap-1.5"
+                >
+                  <Download className="w-3.5 h-3.5" />
+                  导出本地快照 JSON
+                </button>
+                <label className="px-3 py-2 rounded-xl bg-slate-100 hover:bg-slate-200 text-slate-700 text-xs font-medium inline-flex items-center gap-1.5 cursor-pointer">
+                  <Upload className="w-3.5 h-3.5" />
+                  导入离线快照 JSON
+                  <input type="file" accept=".json" onChange={handleImportSnapshotFile} className="hidden" />
+                </label>
+              </div>
+
+              {/* 软件版本与在线更新卡片（GitHub 仅用于发布软件更新） */}
+              <div className="p-3.5 rounded-xl bg-teal-50/60 border border-teal-200/80 space-y-2.5">
                 <div className="flex items-center justify-between gap-2">
                   <div>
-                    <div className="font-bold text-teal-900">软件版本与一键更新（v{APP_VERSION}）</div>
-                    <div className="text-[11px] text-teal-800/80 mt-0.5">
-                      Windows/Android 支持应用内自动下载并拉起安装，iOS 网页版一键刷新缓存
+                    <div className="text-xs font-bold text-slate-900">软件版本与在线更新</div>
+                    <div className="text-[11px] text-slate-500 mt-0.5">
+                      当前版本：v{APP_VERSION}（{runtimePlatform === "windows" ? "Windows 桌面版" : runtimePlatform === "android" ? "Android 手机版" : "iOS 免签网页版"}）
                     </div>
                   </div>
                   <button
                     type="button"
+                    disabled={checkingUpdate || updating}
                     onClick={handleCheckUpdate}
-                    disabled={checkingUpd || installingUpd}
-                    className="px-3 py-1.5 rounded-lg bg-teal-700 hover:bg-teal-800 text-white font-semibold inline-flex items-center gap-1.5 shrink-0 disabled:opacity-50"
+                    className="px-3 py-1.5 rounded-lg bg-white hover:bg-teal-50 border border-teal-300 text-teal-800 text-xs font-semibold inline-flex items-center gap-1.5 disabled:opacity-50"
                   >
-                    <RefreshCw className={`w-3.5 h-3.5 ${checkingUpd ? "animate-spin" : ""}`} />
-                    检查更新
+                    <RefreshCw className={`w-3.5 h-3.5 ${checkingUpdate ? "animate-spin" : ""}`} />
+                    {checkingUpdate ? "检查中…" : "检查更新"}
                   </button>
                 </div>
 
-                {updateInfo && (
-                  <div className="bg-white border border-teal-200 rounded-lg p-3 space-y-2">
+                {updateInfo && updateInfo.has_update && (
+                  <div className="bg-white rounded-lg p-3 border border-teal-200 space-y-2">
                     <div className="flex items-center justify-between">
-                      <span className="font-bold text-slate-900">发现新版本 v{updateInfo.remoteVer}</span>
+                      <span className="text-xs font-bold text-teal-800">发现新版本 v{updateInfo.latest_version}</span>
                       <button
                         type="button"
-                        onClick={handleInstallUpdate}
-                        disabled={installingUpd}
-                        className="px-3 py-1.5 rounded-lg bg-slate-900 hover:bg-slate-800 text-white font-semibold inline-flex items-center gap-1.5 disabled:opacity-50"
+                        disabled={updating}
+                        onClick={handleStartUpdate}
+                        className="px-3 py-1.5 rounded-lg bg-teal-700 hover:bg-teal-800 text-white text-xs font-semibold inline-flex items-center gap-1.5 disabled:opacity-50"
                       >
                         <Download className="w-3.5 h-3.5" />
-                        {installingUpd ? `下载中 ${downloadPct}%` : "一键升级"}
+                        {updating
+                          ? "下载安装中…"
+                          : runtimePlatform === "ios-pwa" || runtimePlatform === "web"
+                          ? "立即刷新最新版"
+                          : "一键下载并安装"}
                       </button>
                     </div>
-                    {installingUpd && (
-                      <div className="w-full h-1.5 bg-slate-100 rounded-full overflow-hidden">
-                        <div className="h-full bg-teal-600 transition-all" style={{ width: `${downloadPct}%` }} />
+                    {downloadProgress && (
+                      <div className="space-y-1">
+                        <div className="w-full h-2 bg-slate-100 rounded-full overflow-hidden">
+                          <div
+                            className="h-full bg-teal-600 transition-all duration-150"
+                            style={{ width: `${downloadProgress.percent}%` }}
+                          />
+                        </div>
+                        <div className="text-[11px] text-slate-500 flex justify-between">
+                          <span>正在下载安装包…</span>
+                          <span>{downloadProgress.percent}%</span>
+                        </div>
+                      </div>
+                    )}
+                    {updateInfo.notes && (
+                      <div className="text-[11px] text-slate-600 whitespace-pre-wrap max-h-24 overflow-y-auto pt-1 border-t border-slate-100">
+                        {updateInfo.notes}
                       </div>
                     )}
                   </div>
                 )}
               </div>
 
-              <div>
-                <label className="block font-semibold text-slate-700 mb-1.5">运行模式</label>
-                <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
-                  <button
-                    type="button"
-                    onClick={() => setDraft({ ...draft, mode: "hybrid-b" })}
-                    className={`p-3 rounded-xl border text-left transition ${
-                      draft.mode === "hybrid-b" ? "border-teal-600 bg-teal-50/70" : "border-slate-200 bg-white"
-                    }`}
-                  >
-                    <div className="font-bold text-slate-900">方案 B：混合双模（当前推荐）</div>
-                    <div className="text-[11px] text-slate-500 mt-0.5">GitHub 加密快照 + Windows 本地桥接强刷</div>
-                  </button>
-                  <button
-                    type="button"
-                    onClick={() => setDraft({ ...draft, mode: "custom-server" })}
-                    className={`p-3 rounded-xl border text-left transition ${
-                      draft.mode === "custom-server" ? "border-teal-600 bg-teal-50/70" : "border-slate-200 bg-white"
-                    }`}
-                  >
-                    <div className="font-bold text-slate-900">自建服务器 API（后续扩展）</div>
-                    <div className="text-[11px] text-slate-500 mt-0.5">购买云服务器后直连统一 HTTPS 接口</div>
-                  </button>
-                </div>
-              </div>
-
-              <div className="bg-slate-50 border border-slate-200 rounded-xl p-3 space-y-2">
-                <div className="flex items-center gap-1.5 font-semibold text-slate-800">
-                  <Lock className="w-3.5 h-3.5 text-teal-700" />
-                  公开仓库数据加密/解密口令（AES-256-GCM）
-                </div>
-                <input
-                  type="password"
-                  placeholder="设置至少 4 位个人口令（需与 GitHub Secret SOLAR_ENCRYPT_PASSPHRASE 一致）"
-                  value={draft.encryptPassphrase}
-                  onChange={(e) => setDraft({ ...draft, encryptPassphrase: e.target.value })}
-                  className="w-full px-3 py-2 bg-white border border-slate-200 rounded-lg"
-                />
-              </div>
-
-              {draft.mode === "hybrid-b" ? (
-                <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
-                  <div>
-                    <label className="block text-slate-500 mb-1">GitHub 用户名</label>
-                    <input
-                      type="text"
-                      placeholder="例如：kxsswd"
-                      value={draft.githubOwner}
-                      onChange={(e) => setDraft({ ...draft, githubOwner: e.target.value })}
-                      className="w-full px-3 py-2 border border-slate-200 rounded-lg"
-                    />
-                  </div>
-                  <div>
-                    <label className="block text-slate-500 mb-1">GitHub 仓库名</label>
-                    <input
-                      type="text"
-                      placeholder="Solar-Ops-Workbench"
-                      value={draft.githubRepo}
-                      onChange={(e) => setDraft({ ...draft, githubRepo: e.target.value })}
-                      className="w-full px-3 py-2 border border-slate-200 rounded-lg"
-                    />
-                  </div>
-                  <div>
-                    <label className="block text-slate-500 mb-1">数据分支名</label>
-                    <input
-                      type="text"
-                      value={draft.githubBranch}
-                      onChange={(e) => setDraft({ ...draft, githubBranch: e.target.value })}
-                      className="w-full px-3 py-2 border border-slate-200 rounded-lg"
-                    />
-                  </div>
-                  <div>
-                    <label className="block text-slate-500 mb-1">国内加速代理前缀（可选）</label>
-                    <input
-                      type="text"
-                      placeholder="例如：https://ghfast.top"
-                      value={draft.githubProxyPrefix}
-                      onChange={(e) => setDraft({ ...draft, githubProxyPrefix: e.target.value })}
-                      className="w-full px-3 py-2 border border-slate-200 rounded-lg"
-                    />
-                  </div>
-                  <div className="sm:col-span-2">
-                    <label className="block text-slate-500 mb-1">GitHub Token（仅 Windows 一键推送台账时需要，纯本地保存）</label>
-                    <input
-                      type="password"
-                      placeholder="github_pat_...（仅需当前仓库 Contents: Read and write 权限）"
-                      value={draft.githubToken}
-                      onChange={(e) => setDraft({ ...draft, githubToken: e.target.value })}
-                      className="w-full px-3 py-2 border border-slate-200 rounded-lg"
-                    />
-                  </div>
-                  <div className="sm:col-span-2">
-                    <label className="block text-slate-500 mb-1">Windows 本地直连采集桥接地址</label>
-                    <input
-                      type="text"
-                      value={draft.localBridgeUrl}
-                      onChange={(e) => setDraft({ ...draft, localBridgeUrl: e.target.value })}
-                      className="w-full px-3 py-2 border border-slate-200 rounded-lg"
-                    />
-                  </div>
-                </div>
-              ) : (
-                <div className="space-y-3">
-                  <div>
-                    <label className="block text-slate-500 mb-1">自建服务器 HTTPS API 地址</label>
-                    <input
-                      type="url"
-                      placeholder="https://solar.yourdomain.com"
-                      value={draft.serverApiUrl}
-                      onChange={(e) => setDraft({ ...draft, serverApiUrl: e.target.value })}
-                      className="w-full px-3 py-2 border border-slate-200 rounded-lg"
-                    />
-                  </div>
-                  <div>
-                    <label className="block text-slate-500 mb-1">自建服务器访问令牌（SOLAR_API_TOKEN）</label>
-                    <input
-                      type="password"
-                      placeholder="服务器部署时设置的访问密钥"
-                      value={draft.serverApiToken}
-                      onChange={(e) => setDraft({ ...draft, serverApiToken: e.target.value })}
-                      className="w-full px-3 py-2 border border-slate-200 rounded-lg"
-                    />
-                  </div>
-                </div>
-              )}
-
-              <div className="pt-2 border-t border-slate-100 flex justify-end">
-                <button
-                  type="button"
-                  onClick={onClearCache}
-                  className="px-3 py-1.5 rounded-lg text-rose-600 hover:bg-rose-50 inline-flex items-center gap-1.5"
-                >
-                  <Trash2 className="w-3.5 h-3.5" />
-                  清除本地数据缓存
-                </button>
-              </div>
+              <button
+                type="button"
+                onClick={() => {
+                  onClearCaches();
+                  onNotify("已清理本地快照与台账缓存（已保存账号保留）");
+                }}
+                className="text-xs text-rose-600 hover:underline inline-flex items-center gap-1"
+              >
+                <Trash2 className="w-3.5 h-3.5" />
+                清理本机数据缓存
+              </button>
             </div>
           )}
         </div>
 
-        <div className="p-4 border-t border-slate-200 flex items-center justify-end gap-2 bg-slate-50/80">
-          <button onClick={onClose} className="px-4 py-2 rounded-xl bg-white border border-slate-200 text-xs font-medium text-slate-700">
+        <div className="px-5 py-3.5 border-t border-slate-100 bg-slate-50/70 flex items-center justify-end gap-2">
+          <button
+            onClick={onClose}
+            className="px-4 py-2 rounded-xl border border-slate-200 bg-white text-slate-600 text-xs font-medium hover:bg-slate-50"
+          >
             取消
           </button>
           <button
-            onClick={handleSaveAll}
+            onClick={handleSave}
             className="px-4 py-2 rounded-xl bg-teal-700 hover:bg-teal-800 text-white text-xs font-semibold inline-flex items-center gap-1.5"
           >
             <Save className="w-3.5 h-3.5" />

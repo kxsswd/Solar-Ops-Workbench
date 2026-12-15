@@ -1,53 +1,37 @@
-use chrono::{DateTime, Local};
-use serde::{Deserialize, Serialize};
-use sha1::{Digest, Sha1};
-use std::io::Write;
+mod mobile_collector;
+
+use serde::Serialize;
+use std::collections::HashMap;
 use std::path::Path;
-use tauri::{Emitter, Manager};
-use tauri_plugin_opener::OpenerExt;
+use std::sync::Mutex;
+use tauri::{AppHandle, Emitter, Manager, RunEvent};
 use walkdir::WalkDir;
 
-#[derive(Debug, Deserialize)]
-pub struct StationHint {
-    pub id: String,
-    pub short: String,
-    pub full: Option<String>,
-}
+#[cfg(target_os = "windows")]
+use std::os::windows::process::CommandExt;
 
-#[derive(Debug, Serialize)]
-#[serde(rename_all = "camelCase")]
-pub struct LocalDocFile {
-    pub id: String,
-    pub sid: String,
-    pub code: String,
-    pub name: String,
-    pub sub: String,
-    pub updated: String,
-    pub size: u64,
-    pub abs_path: String,
-    pub rel_path: String,
-    pub ext: String,
-    pub match_type: String,
-}
+struct CollectorProcess(Mutex<Option<std::process::Child>>);
 
-#[derive(Debug, Serialize)]
-#[serde(rename_all = "camelCase")]
-pub struct ScanResult {
-    pub root_path: String,
-    pub scanned_at: String,
-    pub total_files: usize,
-    pub matched_files: usize,
-    pub files: Vec<LocalDocFile>,
+#[derive(Serialize)]
+struct ScannedFile {
+    path: String,
+    name: String,
+    rel_path: String,
+    size: u64,
+    ext: String,
+    station_hint: Option<String>,
+    doc_code: Option<String>,
 }
 
 #[derive(Serialize)]
 struct UpdateCheckResult {
-    version: String,
+    has_update: bool,
     current_version: String,
-    notes: String,
+    latest_version: String,
     release_url: String,
-    windows_exe: String,
-    android_apk: String,
+    download_url: String,
+    asset_name: String,
+    notes: String,
 }
 
 #[derive(Serialize, Clone)]
@@ -57,64 +41,41 @@ struct DownloadProgressPayload {
     percent: u8,
 }
 
-fn extract_zd_code(segment: &str) -> Option<String> {
-    let bytes = segment.as_bytes();
-    if bytes.len() >= 4 && (segment.starts_with("ZD-") || segment.starts_with("zd-")) {
-        let digits: String = segment[3..].chars().take_while(|c| c.is_ascii_digit()).collect();
-        if !digits.is_empty() {
-            return Some(format!("ZD-{}", digits));
+#[derive(Serialize)]
+struct EmbeddedCollectorStatus {
+    ok: bool,
+    embedded: bool,
+    url: String,
+    message: String,
+}
+
+fn detect_doc_code(name: &str) -> Option<String> {
+    let upper = name.to_uppercase();
+    for i in 1..=28 {
+        let code = format!("D{:02}", i);
+        if upper.contains(&code) {
+            return Some(code);
         }
     }
-    None
-}
-
-fn extract_doc_code(segment: &str) -> Option<String> {
-    let bytes = segment.as_bytes();
-    if bytes.len() >= 3
-        && (bytes[0] == b'D' || bytes[0] == b'd')
-        && bytes[1].is_ascii_digit()
-        && bytes[2].is_ascii_digit()
-    {
-        return Some(format!("D{}{}", bytes[1] as char, bytes[2] as char));
-    }
-    None
-}
-
-fn infer_doc_code_from_text(text: &str) -> Option<String> {
     let rules: &[(&str, &[&str])] = &[
-        ("D01", &["备案", "发改", "立项"]),
-        ("D02", &["接入方案", "批复意见", "接入系统"]),
-        ("D03", &["业主营业执照", "用电方执照"]),
-        ("D04", &["不动产", "产权证", "房产证", "土地证"]),
-        ("D05", &["EMC", "能源管理", "节能服务"]),
-        ("D06", &["屋顶租赁", "租赁合同", "场地租赁"]),
-        ("D07", &["EPC", "总承包", "施工合同"]),
-        ("D08", &["荷载", "结构安全", "加固"]),
-        ("D09", &["图纸", "电气图", "平面图", "竣工图", "CAD"]),
-        ("D10", &["竣工报告", "竣工验收"]),
-        ("D11", &["并网通知单", "国网并网"]),
-        ("D12", &["购售电", "售电合同"]),
-        ("D13", &["保险", "保单", "财产险"]),
-        ("D14", &["项目公司营业执照", "工商档案"]),
-        ("D15", &["并网验收", "验收资料"]),
-        ("D16", &["调度协议", "并网调度"]),
-        ("D17", &["结算", "电费单", "抄表"]),
-        ("D18", &["现场照片", "航拍", "巡检照片"]),
-        ("D19", &["环评", "环保"]),
-        ("D20", &["函件", "告知书", "联系函"]),
-        ("D21", &["工作票", "操作票"]),
-        ("D22", &["巡检", "消缺", "运维记录"]),
-        ("D23", &["试验", "认证", "检测报告"]),
-        ("D24", &["资质", "人员证书", "电工证"]),
-        ("D25", &["移交"]),
-        ("D26", &["经营分析", "运行分析"]),
-        ("D27", &["专项合同"]),
-        ("D28", &["补贴", "政府申报"]),
+        ("D01", &["立项", "备案", "核准"]),
+        ("D02", &["接入系统", "电网接入", "接网意见", "供电方案"]),
+        ("D03", &["购售电", "并网调度", "供用电合同"]),
+        ("D04", &["屋顶租赁", "屋顶协议", "场地租赁", "能源管理", "emc"]),
+        ("D05", &["设计图纸", "施工图", "竣工图", "电气主接线"]),
+        ("D06", &["组件", "逆变器", "出厂检验", "合格证", "设备清册"]),
+        ("D07", &["并网验收", "竣工验收", "启动验收"]),
+        ("D08", &["电表", "计量", "检定证书", "倍率"]),
+        ("D09", &["保险单", "财产险", "机器损坏险"]),
+        ("D10", &["epc", "总承包", "施工合同", "质保"]),
+        ("D11", &["运维协议", "运维合同", "代维"]),
+        ("D12", &["安全", "应急预案", "消防"]),
+        ("D13", &["荷载", "结构复核", "屋面鉴定"]),
     ];
-    let upper = text.to_uppercase();
+    let lower = name.to_lowercase();
     for (code, keywords) in rules {
         for kw in *keywords {
-            if upper.contains(&kw.to_uppercase()) {
+            if lower.contains(kw) {
                 return Some((*code).to_string());
             }
         }
@@ -122,353 +83,444 @@ fn infer_doc_code_from_text(text: &str) -> Option<String> {
     None
 }
 
-#[tauri::command]
-fn scan_docs_folder(root_path: String, stations: Vec<StationHint>) -> Result<ScanResult, String> {
-    let root = Path::new(&root_path);
-    if !root.exists() || !root.is_dir() {
-        return Err(format!("所选目录不存在或无法访问: {}", root_path));
+fn detect_station_code(rel: &str) -> Option<String> {
+    let upper = rel.to_uppercase();
+    if let Some(idx) = upper.find("ZD-") {
+        let rest = &upper[idx..];
+        let code: String = rest
+            .chars()
+            .take(6)
+            .take_while(|c| c.is_ascii_alphanumeric() || *c == '-')
+            .collect();
+        if code.len() >= 5 {
+            return Some(code);
+        }
     }
+    None
+}
 
-    let mut total_files = 0usize;
-    let mut files: Vec<LocalDocFile> = Vec::new();
-
-    for entry in WalkDir::new(root).follow_links(false).into_iter().filter_map(|e| e.ok()) {
+#[tauri::command]
+fn scan_docs_folder(root_dir: String) -> Result<Vec<ScannedFile>, String> {
+    let root = Path::new(&root_dir);
+    if !root.exists() || !root.is_dir() {
+        return Err("所选目录不存在或无法访问".to_string());
+    }
+    let mut results = Vec::new();
+    for entry in WalkDir::new(root)
+        .max_depth(6)
+        .follow_links(false)
+        .into_iter()
+        .filter_map(|e| e.ok())
+    {
         if !entry.file_type().is_file() {
             continue;
         }
         let path = entry.path();
-        let file_name = match path.file_name().and_then(|n| n.to_str()) {
-            Some(n) => n.to_string(),
-            None => continue,
-        };
-        if file_name.starts_with('_') || file_name.starts_with("~$") || file_name.starts_with('.') {
+        let name = entry.file_name().to_string_lossy().to_string();
+        if name.starts_with("~$") || name.starts_with('.') {
             continue;
         }
-        let rel = match path.strip_prefix(root) {
-            Ok(r) => r,
-            Err(_) => continue,
-        };
-        let parts: Vec<String> = rel
-            .components()
-            .filter_map(|c| c.as_os_str().to_str().map(|s| s.to_string()))
-            .collect();
-        if parts.iter().any(|p| p == "_trash" || p == ".git" || p == "node_modules") {
-            continue;
-        }
-        total_files += 1;
-
-        let rel_posix = parts.join("/");
-        let mut sid: Option<String> = None;
-        let mut match_type = String::new();
-
-        for seg in &parts[..parts.len().saturating_sub(1)] {
-            if let Some(found) = extract_zd_code(seg) {
-                sid = Some(found);
-                match_type = "code".to_string();
-                break;
-            }
-        }
-
-        if sid.is_none() {
-            let dir_joined = parts[..parts.len().saturating_sub(1)].join("/");
-            for st in &stations {
-                if !st.short.is_empty() && dir_joined.contains(&st.short) {
-                    sid = Some(st.id.clone());
-                    match_type = "name".to_string();
-                    break;
-                }
-                if let Some(full) = &st.full {
-                    if !full.is_empty() && dir_joined.contains(full) {
-                        sid = Some(st.id.clone());
-                        match_type = "name".to_string();
-                        break;
-                    }
-                }
-            }
-        }
-
-        let sid = match sid {
-            Some(s) => s,
-            None => continue,
-        };
-
-        let mut code: Option<String> = None;
-        for seg in &parts[..parts.len().saturating_sub(1)] {
-            if let Some(found) = extract_doc_code(seg) {
-                code = Some(found);
-                break;
-            }
-        }
-        if code.is_none() {
-            code = infer_doc_code_from_text(&rel_posix);
-        }
-        let code = code.unwrap_or_else(|| "OTHER".to_string());
-
-        let sub = if parts.len() > 3 {
-            parts[2..parts.len() - 1].join("/")
-        } else {
-            "源文件".to_string()
-        };
-
-        let meta = match entry.metadata() {
-            Ok(m) => m,
-            Err(_) => continue,
-        };
-        let updated = meta
-            .modified()
-            .ok()
-            .map(|t| {
-                let dt: DateTime<Local> = t.into();
-                dt.format("%Y-%m-%d").to_string()
-            })
-            .unwrap_or_else(|| "—".to_string());
-
+        let rel_path = path
+            .strip_prefix(root)
+            .unwrap_or(path)
+            .to_string_lossy()
+            .replace('\\', "/");
         let ext = path
             .extension()
-            .and_then(|e| e.to_str())
-            .unwrap_or("")
-            .to_lowercase();
-
-        let mut hasher = Sha1::new();
-        hasher.update(rel_posix.as_bytes());
-        let id = format!("{:x}", hasher.finalize())[..16].to_string();
-
-        files.push(LocalDocFile {
-            id,
-            sid,
-            code,
-            name: file_name,
-            sub,
-            updated,
-            size: meta.len(),
-            abs_path: path.to_string_lossy().to_string(),
-            rel_path: rel_posix,
+            .map(|s| s.to_string_lossy().to_lowercase())
+            .unwrap_or_default();
+        let size = entry.metadata().map(|m| m.len()).unwrap_or(0);
+        let station_hint = detect_station_code(&rel_path);
+        let doc_code = detect_doc_code(&name).or_else(|| detect_doc_code(&rel_path));
+        results.push(ScannedFile {
+            path: path.to_string_lossy().to_string(),
+            name,
+            rel_path,
+            size,
             ext,
-            match_type,
+            station_hint,
+            doc_code,
         });
     }
-
-    files.sort_by(|a, b| {
-        a.sid
-            .cmp(&b.sid)
-            .then_with(|| a.code.cmp(&b.code))
-            .then_with(|| a.name.cmp(&b.name))
-    });
-
-    let matched_files = files.len();
-    Ok(ScanResult {
-        root_path,
-        scanned_at: Local::now().format("%Y-%m-%d %H:%M:%S").to_string(),
-        total_files,
-        matched_files,
-        files,
-    })
+    Ok(results)
 }
 
 #[tauri::command]
-fn reveal_in_explorer(path: String) -> Result<(), String> {
+fn reveal_in_explorer(file_path: String) -> Result<(), String> {
     #[cfg(target_os = "windows")]
     {
         std::process::Command::new("explorer")
-            .args(["/select,", &path])
+            .args(["/select,", &file_path])
             .spawn()
             .map_err(|e| format!("无法打开资源管理器: {}", e))?;
         return Ok(());
     }
     #[cfg(not(target_os = "windows"))]
     {
-        let _ = path;
-        Err("仅 Windows 桌面端支持定位本地文件夹".to_string())
+        let _ = file_path;
+        Err("仅 Windows 桌面端支持打开本地文件目录".to_string())
     }
 }
 
 #[tauri::command]
-async fn check_app_update(repo: String, fallback_version_url: String) -> Result<UpdateCheckResult, String> {
+async fn ensure_embedded_collector(app: AppHandle) -> Result<EmbeddedCollectorStatus, String> {
+    let url = "http://127.0.0.1:8787".to_string();
+    let health_url = format!("{}/api/health", url);
+
     let client = reqwest::Client::builder()
-        .user_agent(format!("SolarOpsWorkbench/{}", env!("CARGO_PKG_VERSION")))
+        .timeout(std::time::Duration::from_secs(2))
         .build()
         .map_err(|e| e.to_string())?;
 
-    let api_url = format!("https://api.github.com/repos/{}/releases/latest", repo.trim());
-    if let Ok(resp) = client.get(&api_url).send().await {
+    if let Ok(resp) = client.get(&health_url).send().await {
         if resp.status().is_success() {
-            if let Ok(rel) = resp.json::<serde_json::Value>().await {
-                let tag = rel["tag_name"].as_str().unwrap_or("").trim_start_matches('v').to_string();
-                if !tag.is_empty() {
-                    let mut windows_exe = String::new();
-                    let mut android_apk = String::new();
-                    if let Some(assets) = rel["assets"].as_array() {
-                        for a in assets {
-                            let name = a["name"].as_str().unwrap_or("").to_lowercase();
-                            let url = a["browser_download_url"].as_str().unwrap_or("").to_string();
-                            if name.ends_with(".exe") && windows_exe.is_empty() {
-                                windows_exe = url;
-                            } else if name.ends_with(".apk") && android_apk.is_empty() {
-                                android_apk = url;
-                            }
-                        }
-                    }
-                    return Ok(UpdateCheckResult {
-                        version: tag,
-                        current_version: env!("CARGO_PKG_VERSION").to_string(),
-                        notes: rel["body"].as_str().unwrap_or("").to_string(),
-                        release_url: rel["html_url"].as_str().unwrap_or("").to_string(),
-                        windows_exe,
-                        android_apk,
+            return Ok(EmbeddedCollectorStatus {
+                ok: true,
+                embedded: true,
+                url,
+                message: "本地内置采集引擎运行中".to_string(),
+            });
+        }
+    }
+
+    #[cfg(target_os = "windows")]
+    {
+        let res_dir = app
+            .path()
+            .resource_dir()
+            .map_err(|e| format!("无法获取应用资源目录: {}", e))?;
+
+        let bundled_node = res_dir.join("resources").join("node").join("node.exe");
+        let bundled_bridge = res_dir
+            .join("resources")
+            .join("collector")
+            .join("local-bridge.mjs");
+
+        let alt_bridge = res_dir.join("collector").join("local-bridge.mjs");
+        let bridge_path = if bundled_bridge.exists() {
+            bundled_bridge
+        } else if alt_bridge.exists() {
+            alt_bridge
+        } else {
+            return Err("未找到内置采集引擎文件（collector/local-bridge.mjs）".to_string());
+        };
+
+        let node_exe = if bundled_node.exists() {
+            bundled_node.to_string_lossy().to_string()
+        } else {
+            "node".to_string()
+        };
+
+        let data_dir = app
+            .path()
+            .app_data_dir()
+            .map_err(|e| format!("无法获取本机应用数据目录: {}", e))?
+            .join("collector-data");
+        std::fs::create_dir_all(&data_dir).map_err(|e| format!("创建采集数据目录失败: {}", e))?;
+
+        let work_cwd = bridge_path
+            .parent()
+            .unwrap_or_else(|| Path::new("."))
+            .to_path_buf();
+
+        let mut cmd = std::process::Command::new(&node_exe);
+        cmd.arg(&bridge_path)
+            .current_dir(&work_cwd)
+            .env("SOLAR_DATA_DIR", data_dir.to_string_lossy().to_string())
+            .env("PORT", "8787")
+            .creation_flags(0x08000000); // CREATE_NO_WINDOW
+
+        let child = cmd
+            .spawn()
+            .map_err(|e| format!("启动内置采集引擎失败 ({}): {}", node_exe, e))?;
+
+        if let Some(state) = app.try_state::<CollectorProcess>() {
+            if let Ok(mut guard) = state.0.lock() {
+                if let Some(mut old) = guard.take() {
+                    let _ = old.kill();
+                }
+                *guard = Some(child);
+            }
+        }
+
+        for _ in 0..20 {
+            tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+            if let Ok(resp) = client.get(&health_url).send().await {
+                if resp.status().is_success() {
+                    return Ok(EmbeddedCollectorStatus {
+                        ok: true,
+                        embedded: true,
+                        url,
+                        message: "已自动拉起内置采集引擎（零外部依赖）".to_string(),
                     });
                 }
             }
         }
+
+        return Err("内置采集引擎启动超时，请检查防火墙是否拦截本机 8787 端口".to_string());
     }
 
+    #[cfg(not(target_os = "windows"))]
+    {
+        let _ = app;
+        Ok(EmbeddedCollectorStatus {
+            ok: false,
+            embedded: false,
+            url,
+            message: "移动端使用手机本机直采模式，无需桌面内置 Node 引擎".to_string(),
+        })
+    }
+}
+
+#[tauri::command]
+async fn native_direct_collect(
+    creds_json: String,
+) -> Result<mobile_collector::DirectCollectResult, String> {
+    mobile_collector::run_direct_collect(creds_json).await
+}
+
+fn parse_ver(v: &str) -> Vec<u32> {
+    v.trim()
+        .trim_start_matches('v')
+        .trim_start_matches('V')
+        .split('.')
+        .map(|s| s.parse::<u32>().unwrap_or(0))
+        .collect()
+}
+
+fn is_newer_version(latest: &str, current: &str) -> bool {
+    let a = parse_ver(latest);
+    let b = parse_ver(current);
+    let len = a.len().max(b.len());
+    for i in 0..len {
+        let va = *a.get(i).unwrap_or(&0);
+        let vb = *b.get(i).unwrap_or(&0);
+        if va > vb {
+            return true;
+        }
+        if va < vb {
+            return false;
+        }
+    }
+    false
+}
+
+#[tauri::command]
+async fn check_app_update(
+    repo: String,
+    current_version: String,
+    platform: String,
+) -> Result<UpdateCheckResult, String> {
+    let client = reqwest::Client::builder()
+        .user_agent("Solar-Ops-Workbench-Updater/2.0")
+        .timeout(std::time::Duration::from_secs(15))
+        .build()
+        .map_err(|e| format!("创建网络客户端失败: {}", e))?;
+
+    let api_url = format!("https://api.github.com/repos/{}/releases/latest", repo);
     let resp = client
-        .get(fallback_version_url.trim())
+        .get(&api_url)
+        .header("Accept", "application/vnd.github+json")
         .send()
         .await
-        .map_err(|e| format!("无法连接更新源: {e}"))?;
-    let val: serde_json::Value = resp.json().await.map_err(|e| format!("解析版本清单失败: {e}"))?;
+        .map_err(|e| format!("检查更新失败，请检查网络: {}", e))?;
+
+    if !resp.status().is_success() {
+        return Err(format!("GitHub Releases 接口返回状态 {}", resp.status()));
+    }
+
+    let json: serde_json::Value = resp
+        .json()
+        .await
+        .map_err(|e| format!("解析版本信息失败: {}", e))?;
+
+    let tag = json["tag_name"]
+        .as_str()
+        .unwrap_or(&current_version)
+        .trim_start_matches('v')
+        .trim_start_matches('V')
+        .to_string();
+    let release_url = json["html_url"]
+        .as_str()
+        .unwrap_or("")
+        .to_string();
+    let notes = json["body"].as_str().unwrap_or("").to_string();
+
+    let mut download_url = String::new();
+    let mut asset_name = String::new();
+    if let Some(assets) = json["assets"].as_array() {
+        let mut candidates: HashMap<&str, (String, String)> = HashMap::new();
+        for asset in assets {
+            let name = asset["name"].as_str().unwrap_or("");
+            let url = asset["browser_download_url"].as_str().unwrap_or("");
+            let lower = name.to_lowercase();
+            if lower.ends_with(".exe") {
+                candidates.insert("windows", (name.to_string(), url.to_string()));
+            } else if lower.ends_with(".apk") {
+                candidates.insert("android", (name.to_string(), url.to_string()));
+            }
+        }
+        if let Some((n, u)) = candidates.get(platform.as_str()) {
+            asset_name = n.clone();
+            download_url = u.clone();
+        }
+    }
+
     Ok(UpdateCheckResult {
-        version: val["version"].as_str().unwrap_or(env!("CARGO_PKG_VERSION")).trim_start_matches('v').to_string(),
-        current_version: env!("CARGO_PKG_VERSION").to_string(),
-        notes: val["notes"].as_str().unwrap_or("").to_string(),
-        release_url: val["release_url"].as_str().unwrap_or("").to_string(),
-        windows_exe: val["windows_exe"].as_str().unwrap_or("").to_string(),
-        android_apk: val["android_apk"].as_str().unwrap_or("").to_string(),
+        has_update: is_newer_version(&tag, &current_version),
+        current_version,
+        latest_version: tag,
+        release_url,
+        download_url,
+        asset_name,
+        notes,
     })
+}
+
+async fn download_file_with_progress(
+    app: &AppHandle,
+    url: &str,
+    dest: &Path,
+) -> Result<(), String> {
+    let client = reqwest::Client::builder()
+        .user_agent("Solar-Ops-Workbench-Updater/2.0")
+        .timeout(std::time::Duration::from_secs(300))
+        .build()
+        .map_err(|e| format!("初始化下载器失败: {}", e))?;
+
+    let mut resp = client
+        .get(url)
+        .send()
+        .await
+        .map_err(|e| format!("下载安装包失败: {}", e))?;
+
+    if !resp.status().is_success() {
+        return Err(format!("下载失败，服务器返回 {}", resp.status()));
+    }
+
+    let total = resp.content_length().unwrap_or(0);
+    if let Some(parent) = dest.parent() {
+        std::fs::create_dir_all(parent).map_err(|e| format!("创建临时目录失败: {}", e))?;
+    }
+    let mut file =
+        std::fs::File::create(dest).map_err(|e| format!("创建安装包文件失败: {}", e))?;
+    let mut downloaded: u64 = 0;
+    let mut last_percent: u8 = 0;
+
+    use std::io::Write;
+    while let Some(chunk) = resp
+        .chunk()
+        .await
+        .map_err(|e| format!("读取下载流失败: {}", e))?
+    {
+        file.write_all(&chunk)
+            .map_err(|e| format!("写入文件失败: {}", e))?;
+        downloaded += chunk.len() as u64;
+        let percent = if total > 0 {
+            ((downloaded as f64 / total as f64) * 100.0).min(100.0) as u8
+        } else {
+            0
+        };
+        if percent != last_percent || downloaded == total {
+            last_percent = percent;
+            let _ = app.emit(
+                "update-download-progress",
+                DownloadProgressPayload {
+                    downloaded,
+                    total,
+                    percent,
+                },
+            );
+        }
+    }
+    Ok(())
 }
 
 #[tauri::command]
 async fn download_and_run_windows_installer(
-    app: tauri::AppHandle,
+    app: AppHandle,
     url: String,
-    version: String,
+    filename: String,
 ) -> Result<String, String> {
-    let client = reqwest::Client::builder()
-        .user_agent(format!("SolarOpsWorkbench/{}", env!("CARGO_PKG_VERSION")))
-        .build()
-        .map_err(|e| e.to_string())?;
-    let mut resp = client.get(&url).send().await.map_err(|e| format!("下载安装包失败: {e}"))?;
-    if !resp.status().is_success() {
-        return Err(format!("下载返回异常状态码: {}", resp.status()));
-    }
-    let total = resp.content_length().unwrap_or(0);
-    let safe_ver: String = version.chars().filter(|c| c.is_ascii_alphanumeric() || *c == '.' || *c == '-').collect();
-    let dest = std::env::temp_dir().join(format!("SolarOpsWorkbench-Setup-{safe_ver}.exe"));
-    let mut file = std::fs::File::create(&dest).map_err(|e| format!("无法写入临时文件: {e}"))?;
-    let mut downloaded: u64 = 0;
-    let mut last_pct: u8 = 0;
-
-    while let Some(chunk) = resp.chunk().await.map_err(|e| format!("读取下载流失败: {e}"))? {
-        file.write_all(&chunk).map_err(|e| format!("写入安装包失败: {e}"))?;
-        downloaded += chunk.len() as u64;
-        let pct = if total > 0 { ((downloaded.saturating_mul(100)) / total).min(100) as u8 } else { 0 };
-        if pct != last_pct {
-            last_pct = pct;
-            let _ = app.emit("update-download-progress", DownloadProgressPayload { downloaded, total, percent: pct });
-        }
-    }
-    file.flush().map_err(|e| e.to_string())?;
-    drop(file);
-    let _ = app.emit("update-download-progress", DownloadProgressPayload { downloaded, total: total.max(downloaded), percent: 100 });
-
     #[cfg(target_os = "windows")]
     {
-        let launched = std::process::Command::new(&dest).spawn().is_ok()
-            || std::process::Command::new("cmd")
-                .args(["/C", "start", "", &dest.to_string_lossy()])
-                .spawn()
-                .is_ok();
-        if !launched {
-            return Err(format!("无法启动安装程序，请手动运行: {}", dest.to_string_lossy()));
-        }
-        app.exit(0);
+        let safe_name = if filename.trim().is_empty() {
+            "SolarOpsWorkbench-Setup.exe".to_string()
+        } else {
+            filename
+        };
+        let dest = std::env::temp_dir().join("solar_ops_update").join(safe_name);
+        download_file_with_progress(&app, &url, &dest).await?;
+        std::process::Command::new(&dest)
+            .spawn()
+            .map_err(|e| format!("拉起安装程序失败: {}", e))?;
+        return Ok(dest.to_string_lossy().to_string());
     }
-
-    Ok(dest.to_string_lossy().into_owned())
+    #[cfg(not(target_os = "windows"))]
+    {
+        let _ = (app, url, filename);
+        Err("仅 Windows 桌面端支持自动运行安装包".to_string())
+    }
 }
 
 #[tauri::command]
 async fn download_android_apk_in_app(
-    app: tauri::AppHandle,
+    app: AppHandle,
     url: String,
-    version: String,
+    filename: String,
 ) -> Result<String, String> {
-    let client = reqwest::Client::builder()
-        .user_agent(format!("SolarOpsWorkbench/{}", env!("CARGO_PKG_VERSION")))
-        .build()
-        .map_err(|e| e.to_string())?;
-    let mut resp = client.get(&url).send().await.map_err(|e| format!("下载 APK 失败: {e}"))?;
-    if !resp.status().is_success() {
-        return Err(format!("下载返回异常状态码: {}", resp.status()));
-    }
-    let total = resp.content_length().unwrap_or(0);
-    let safe_ver: String = version.chars().filter(|c| c.is_ascii_alphanumeric() || *c == '.' || *c == '-').collect();
-    let filename = format!("SolarOpsWorkbench-v{safe_ver}.apk");
-
-    let mut candidates: Vec<std::path::PathBuf> = Vec::new();
-    if let Ok(cache) = app.path().app_cache_dir() {
-        candidates.push(cache.join("updates").join(&filename));
-        candidates.push(cache.join(&filename));
-    }
-    if let Ok(data) = app.path().app_data_dir() {
-        candidates.push(data.join("updates").join(&filename));
-    }
-    if let Ok(dl) = app.path().download_dir() {
-        candidates.push(dl.join(&filename));
-    }
-    candidates.push(std::env::temp_dir().join(&filename));
-
-    let mut dest_and_file: Option<(std::path::PathBuf, std::fs::File)> = None;
-    let mut last_err = String::new();
-    for cand in candidates {
-        if let Some(parent) = cand.parent() {
-            let _ = std::fs::create_dir_all(parent);
-        }
-        match std::fs::File::create(&cand) {
-            Ok(f) => { dest_and_file = Some((cand, f)); break; }
-            Err(e) => { last_err = e.to_string(); }
-        }
-    }
-    let (dest, mut file) = dest_and_file.ok_or_else(|| format!("无法创建本地 APK 文件: {last_err}"))?;
-
-    let mut downloaded: u64 = 0;
-    let mut last_pct: u8 = 0;
-    while let Some(chunk) = resp.chunk().await.map_err(|e| format!("读取 APK 数据流失败: {e}"))? {
-        file.write_all(&chunk).map_err(|e| format!("写入 APK 失败: {e}"))?;
-        downloaded += chunk.len() as u64;
-        let pct = if total > 0 { ((downloaded.saturating_mul(100)) / total).min(100) as u8 } else { 0 };
-        if pct != last_pct {
-            last_pct = pct;
-            let _ = app.emit("update-download-progress", DownloadProgressPayload { downloaded, total, percent: pct });
-        }
-    }
-    file.flush().map_err(|e| e.to_string())?;
-    drop(file);
-    let _ = app.emit("update-download-progress", DownloadProgressPayload { downloaded, total: total.max(downloaded), percent: 100 });
-
-    Ok(dest.to_string_lossy().into_owned())
+    let safe_name = if filename.trim().is_empty() {
+        "solar-ops-workbench-update.apk".to_string()
+    } else {
+        filename
+    };
+    let base_dir = app
+        .path()
+        .cache_dir()
+        .or_else(|_| app.path().app_cache_dir())
+        .map_err(|e| format!("无法获取缓存目录: {}", e))?;
+    let dest = base_dir.join("updates").join(safe_name);
+    download_file_with_progress(&app, &url, &dest).await?;
+    Ok(dest.to_string_lossy().to_string())
 }
 
 #[tauri::command]
-fn open_external_url(app: tauri::AppHandle, url: String) -> Result<(), String> {
+fn open_external_url(app: AppHandle, url: String) -> Result<(), String> {
+    use tauri_plugin_opener::OpenerExt;
     app.opener()
-        .open_url(&url, None::<&str>)
-        .map_err(|e| format!("无法打开链接: {e}"))
+        .open_url(url, None::<&str>)
+        .map_err(|e| format!("无法打开链接: {}", e))
 }
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
-    tauri::Builder::default()
+    let app = tauri::Builder::default()
+        .manage(CollectorProcess(Mutex::new(None)))
         .plugin(tauri_plugin_dialog::init())
+        .plugin(tauri_plugin_fs::init())
         .plugin(tauri_plugin_opener::init())
         .invoke_handler(tauri::generate_handler![
             scan_docs_folder,
             reveal_in_explorer,
+            ensure_embedded_collector,
+            native_direct_collect,
             check_app_update,
             download_and_run_windows_installer,
             download_android_apk_in_app,
             open_external_url
         ])
-        .run(tauri::generate_context!())
-        .expect("error while running solar ops workbench");
+        .build(tauri::generate_context!())
+        .expect("error while building Solar Ops Workbench");
+
+    app.run(|app_handle, event| {
+        if let RunEvent::Exit = event {
+            if let Some(state) = app_handle.try_state::<CollectorProcess>() {
+                if let Ok(mut guard) = state.0.lock() {
+                    if let Some(mut child) = guard.take() {
+                        let _ = child.kill();
+                    }
+                }
+            }
+        }
+    });
 }

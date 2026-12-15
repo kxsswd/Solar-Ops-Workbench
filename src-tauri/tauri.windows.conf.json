@@ -1,0 +1,8 @@
+{
+  "bundle": {
+    "resources": {
+      "resources/node/node.exe": "resources/node/node.exe",
+      "resources/collector": "resources/collector"
+    }
+  }
+}

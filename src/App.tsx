@@ -8,6 +8,7 @@ import {
   Settings,
   Sun,
 } from "lucide-react";
+import { CaptchaModal } from "./components/CaptchaModal";
 import { DocsView } from "./components/DocsView";
 import { FinanceView } from "./components/FinanceView";
 import { InverterModal } from "./components/InverterModal";
@@ -16,10 +17,15 @@ import { MeteringView } from "./components/MeteringView";
 import { OverviewView } from "./components/OverviewView";
 import { SettingsModal } from "./components/SettingsModal";
 import { StationDrawer } from "./components/StationDrawer";
+import { PV_PLATFORMS } from "./data/platforms";
+import { buildAndroidExtractorJs } from "./services/androidExtractors";
 import {
+  ensureWindowsEmbeddedCollector,
   loadWorkbenchData,
   mergeRawSnapshotWithLedger,
-  triggerBridgeOrServerRefresh,
+  mergeSinglePlatformPayload,
+  runAndroidNativeDirectCollect,
+  runWindowsEmbeddedCollection,
 } from "./services/dataService";
 import {
   openLocalDocFile,
@@ -45,6 +51,7 @@ import {
 import {
   clearAllLocalCaches,
   loadCachedLedger,
+  loadCachedRawLive,
   loadLocalCredentials,
   loadLocalDocsCache,
   loadSettings,
@@ -67,7 +74,6 @@ const NAV_ITEMS: Array<{ key: NavKey; label: string; icon: React.ComponentType<{
 export default function App() {
   const runtimePlatform = detectRuntimePlatform();
   const supportsLocalDocs = supportsLocalDocsLibrary();
-  const isDesktop = runtimePlatform === "windows";
 
   const [nav, setNav] = useState<NavKey>("overview");
   const [settings, setSettings] = useState<AppSettings>(() => loadSettings());
@@ -75,6 +81,7 @@ export default function App() {
   const [ledger, setLedger] = useState<LedgerBundle | null>(() => loadCachedLedger());
   const [snapshot, setSnapshot] = useState<WorkbenchSnapshot | null>(null);
   const [loading, setLoading] = useState(false);
+  const [collectProgress, setCollectProgress] = useState("");
 
   // Windows 专属本地资料库状态
   const [localDocFiles, setLocalDocFiles] = useState<LocalDocFile[]>(() => loadLocalDocsCache()?.files || []);
@@ -84,52 +91,139 @@ export default function App() {
   const [selectedStation, setSelectedStation] = useState<StationRow | null>(null);
   const [selectedInverter, setSelectedInverter] = useState<InverterDevice | null>(null);
   const [settingsOpen, setSettingsOpen] = useState(false);
+  const [captchaTarget, setCaptchaTarget] = useState<{ id: string; name: string } | null>(null);
   const [toast, setToast] = useState<{ msg: string; error?: boolean } | null>(null);
 
   const notify = useCallback((msg: string, isError = false) => {
     setToast({ msg, error: isError });
     window.setTimeout(() => {
       setToast((cur) => (cur?.msg === msg ? null : cur));
-    }, 4500);
+    }, 5000);
   }, []);
 
   const refreshViewData = useCallback(
     async (cfg: AppSettings, silent = false) => {
       setLoading(true);
       try {
-        const data = await loadWorkbenchData(cfg);
+        const data = await loadWorkbenchData(cfg, runtimePlatform);
         setSnapshot(data);
-        if (!silent) notify(`数据已更新（${data.meta.sourceLabel}）`);
+        if (!silent) notify(`数据已加载（${data.meta.sourceLabel}）`);
       } catch (e: any) {
         notify(e?.message || "拉取数据失败，已保留本地缓存", true);
       } finally {
         setLoading(false);
       }
     },
-    [notify]
+    [notify, runtimePlatform]
   );
 
+  // 初始化加载 & Windows 自动拉起内置采集引擎
   useEffect(() => {
+    if (runtimePlatform === "windows") {
+      ensureWindowsEmbeddedCollector().catch(() => {});
+    }
     refreshViewData(settings, true);
   }, []);
 
-  const handleTriggerDirectRefresh = async () => {
+  // 注册 Android 原生内置浏览器直采回调
+  useEffect(() => {
+    (window as any).__onNativePlatformCollected = (platformId: string, payloadJson: string) => {
+      try {
+        const parsed = JSON.parse(payloadJson);
+        const merged = mergeSinglePlatformPayload(platformId, parsed, "Android 手机本机直采");
+        setSnapshot(merged);
+        const pdef = PV_PLATFORMS.find((p) => p.id === platformId);
+        notify(`${pdef?.name || platformId} 直采成功，页面已更新`);
+      } catch (e: any) {
+        notify(`解析 ${platformId} 数据失败：${e?.message || e}`, true);
+      }
+    };
+    return () => {
+      delete (window as any).__onNativePlatformCollected;
+    };
+  }, [notify]);
+
+  // Windows 定时自动采集
+  const handleTriggerDirectRefresh = useCallback(async () => {
     setLoading(true);
+    setCollectProgress("");
     try {
-      const res = await triggerBridgeOrServerRefresh(settings, credentials);
-      notify(res.message);
+      if (runtimePlatform === "windows") {
+        const merged = await runWindowsEmbeddedCollection(settings, credentials, (msg) => {
+          setCollectProgress(msg);
+        });
+        setSnapshot(merged);
+        notify("本机全平台直采完成，页面已更新");
+      } else if (runtimePlatform === "android") {
+        setCollectProgress("正在通过手机本机网络直连采集…");
+        const merged = await runAndroidNativeDirectCollect(credentials);
+        setSnapshot(merged);
+        notify("手机直采完成，其余加密平台可点卡片「内置浏览器直采」");
+      } else {
+        await refreshViewData(settings, false);
+      }
     } catch (e: any) {
-      notify(e?.message || "无法连接本地采集桥接服务（请先在 Windows 启动 collector/local-bridge.mjs）", true);
+      notify(e?.message || "本地直采失败，请检查账号密码或网络", true);
     } finally {
       setLoading(false);
+      setCollectProgress("");
+    }
+  }, [runtimePlatform, settings, credentials, notify, refreshViewData]);
+
+  useEffect(() => {
+    const mins = settings.autoRefreshMinutes || 0;
+    if (runtimePlatform !== "windows" || mins <= 0) return;
+    const timer = window.setInterval(() => {
+      handleTriggerDirectRefresh();
+    }, mins * 60_000);
+    return () => window.clearInterval(timer);
+  }, [runtimePlatform, settings.autoRefreshMinutes, handleTriggerDirectRefresh]);
+
+  const handleOpenCaptchaPlatform = async (platformId: string, platformName: string) => {
+    try {
+      await ensureWindowsEmbeddedCollector();
+      const base = (settings.localBridgeUrl || "http://127.0.0.1:8787").trim().replace(/\/+$/, "");
+      const activeCreds: Record<string, { username: string; password: string }> = {};
+      for (const [pid, c] of Object.entries(credentials)) {
+        if (c.username || c.password) activeCreds[pid] = { username: c.username, password: c.password };
+      }
+      await fetch(`${base}/api/credentials/sync`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ platforms: activeCreds }),
+      });
+      setCaptchaTarget({ id: platformId, name: platformName });
+    } catch (e: any) {
+      notify(e?.message || "内置采集引擎未能启动", true);
+    }
+  };
+
+  const handleOpenAndroidWebCollector = (platformId: string) => {
+    const pdef = PV_PLATFORMS.find((p) => p.id === platformId);
+    if (!pdef) return;
+    const cred = credentials[platformId] || { username: "", password: "" };
+    const bridge = (window as any).NativeAndroidCollector;
+    if (bridge && typeof bridge.openPlatformCollector === "function") {
+      const extractJs = buildAndroidExtractorJs(platformId);
+      bridge.openPlatformCollector(
+        pdef.id,
+        pdef.name,
+        pdef.url,
+        cred.username || "",
+        cred.password || "",
+        extractJs
+      );
+    } else {
+      notify("请在 Android 安装包内使用「内置浏览器直采」功能", true);
     }
   };
 
   const handleLedgerImported = (bundle: LedgerBundle) => {
     setLedger(bundle);
     saveCachedLedger(bundle);
+    const rawLive = loadCachedRawLive();
     setSnapshot((prev) =>
-      mergeRawSnapshotWithLedger(null, bundle, prev?.meta.sourceLabel || "本地导入台账")
+      mergeRawSnapshotWithLedger(rawLive, bundle, prev?.meta.sourceLabel || "本地导入台账")
     );
   };
 
@@ -218,13 +312,13 @@ export default function App() {
         >
           <span className="inline-flex items-center gap-2">
             <Settings className="w-4 h-4 text-teal-700" />
-            账号与同步设置
+            账号与本地设置
           </span>
-          <span className="text-[10px] text-slate-400">本地加密</span>
+          <span className="text-[10px] text-slate-400">本地直采</span>
         </button>
       </aside>
 
-      {/* 移动端顶部栏（适配 iOS 安全区） */}
+      {/* 移动端顶部栏 */}
       <header className="md:hidden sticky top-0 z-30 glass-bar border-b border-slate-200/80 px-4 py-2.5 safe-top flex items-center justify-between">
         <div className="flex items-center gap-2">
           <div className="w-7 h-7 rounded-lg bg-teal-700 text-white flex items-center justify-center">
@@ -253,47 +347,64 @@ export default function App() {
             {nav === "overview" && (
               <OverviewView
                 snapshot={snapshot}
+                runtimePlatform={runtimePlatform}
                 loading={loading}
-                canDirectRefresh={isDesktop || settings.mode === "custom-server"}
-                onPullLatest={() => refreshViewData(settings)}
+                collectProgress={collectProgress}
+                onPullLatest={() => refreshViewData(settings, false)}
                 onTriggerDirectRefresh={handleTriggerDirectRefresh}
+                onOpenCaptchaPlatform={handleOpenCaptchaPlatform}
+                onOpenAndroidWebCollector={handleOpenAndroidWebCollector}
                 onSelectStation={setSelectedStation}
                 onSelectInverter={setSelectedInverter}
               />
             )}
+
             {nav === "ledger" && (
               <LedgerView
                 stations={snapshot.stations}
                 ledger={ledger}
                 settings={settings}
-                isDesktop={isDesktop}
+                isDesktop={runtimePlatform === "windows"}
                 onLedgerImported={handleLedgerImported}
                 onSelectStation={setSelectedStation}
                 onNotify={notify}
               />
             )}
+
             {nav === "docs" && (
               <DocsView
-                supportsLocalDocs={supportsLocalDocs}
                 stations={snapshot.stations}
                 docsMeta={snapshot.docsMeta}
+                supportsLocalDocs={supportsLocalDocs}
                 localDocsRoot={settings.localDocsRoot}
                 localDocFiles={localDocFiles}
                 scannedAt={localDocsScannedAt}
                 scanning={scanningDocs}
                 onPickFolder={handlePickDocsFolder}
                 onRescanFolder={() => runDocsScan(settings.localDocsRoot)}
-                onOpenFile={(p) => openLocalDocFile(p).catch((e) => notify(String(e), true))}
-                onRevealFile={(p) => revealLocalDocInExplorer(p).catch((e) => notify(String(e), true))}
-                onSelectStation={setSelectedStation}
+                onOpenFile={async (f) => {
+                  try {
+                    await openLocalDocFile(f.absPath);
+                  } catch (e: any) {
+                    notify(e?.message || "无法打开文件", true);
+                  }
+                }}
+                onRevealFile={async (f) => {
+                  try {
+                    await revealLocalDocInExplorer(f.absPath);
+                  } catch (e: any) {
+                    notify(e?.message || "无法定位文件", true);
+                  }
+                }}
               />
             )}
-            {nav === "metering" && <MeteringView weMetering={snapshot.weMetering} />}
+
+            {nav === "metering" && <MeteringView metering={snapshot.weMetering} />}
+
             {nav === "finance" && (
               <FinanceView
                 payments={snapshot.payments}
-                stations={snapshot.stations}
-                onTogglePaid={(key) =>
+                onToggleChecked={(key) =>
                   updatePayments((list) => list.map((p) => (p.key === key ? { ...p, checked: !p.checked } : p)))
                 }
                 onAddPayment={(item) => updatePayments((list) => [item, ...list])}
@@ -304,43 +415,51 @@ export default function App() {
         )}
       </main>
 
-      {/* 移动端底部 5 标签导航栏（44px+ 触控热区 + iOS 底部安全区） */}
-      <nav className="md:hidden fixed bottom-0 inset-x-0 z-30 glass-bar border-t border-slate-200/80 grid grid-cols-5 px-1 pt-1 safe-bottom">
-        {NAV_ITEMS.map(({ key, label, icon: Icon }) => {
-          const active = nav === key;
-          return (
-            <button
-              key={key}
-              onClick={() => setNav(key)}
-              className={`min-h-[48px] flex flex-col items-center justify-center gap-0.5 rounded-xl text-[11px] font-medium transition ${
-                active ? "text-teal-700 font-semibold" : "text-slate-500"
-              }`}
-            >
-              <Icon className={`w-5 h-5 ${active ? "text-teal-700" : "text-slate-400"}`} />
-              <span>{label}</span>
-            </button>
-          );
-        })}
+      {/* 移动端底部导航栏 */}
+      <nav className="md:hidden fixed bottom-0 left-0 right-0 z-30 glass-bar border-t border-slate-200/80 safe-bottom grid grid-cols-5 px-1 py-1.5">
+        {NAV_ITEMS.map(({ key, label, icon: Icon }) => (
+          <button
+            key={key}
+            onClick={() => setNav(key)}
+            className={`flex flex-col items-center justify-center py-1 rounded-xl text-[10px] font-medium transition ${
+              nav === key ? "text-teal-700 font-semibold" : "text-slate-500"
+            }`}
+          >
+            <Icon className={`w-4 h-4 mb-0.5 ${nav === key ? "text-teal-700" : "text-slate-400"}`} />
+            <span>{label}</span>
+          </button>
+        ))}
       </nav>
 
-      {/* 360° 电站详情抽屉 */}
+      {/* 弹窗与抽屉 */}
       <StationDrawer
         station={selectedStation}
         docsMeta={snapshot?.docsMeta || []}
         supportsLocalDocs={supportsLocalDocs}
-        localFiles={localDocFiles}
+        localDocFiles={localDocFiles}
         onClose={() => setSelectedStation(null)}
-        onSelectInverter={setSelectedInverter}
-        onOpenFile={(p) => openLocalDocFile(p).catch((e) => notify(String(e), true))}
-        onRevealFile={(p) => revealLocalDocInExplorer(p).catch((e) => notify(String(e), true))}
+        onSelectInverter={(inv) => setSelectedInverter(inv)}
+        onOpenLocalFile={(f) => openLocalDocFile(f.absPath).catch((e) => notify(String(e), true))}
+        onRevealLocalFile={(f) => revealLocalDocInExplorer(f.absPath).catch((e) => notify(String(e), true))}
       />
 
-      {/* 逆变器详情弹窗 */}
       <InverterModal inverter={selectedInverter} onClose={() => setSelectedInverter(null)} />
 
-      {/* 账号与同步设置弹窗 */}
+      <CaptchaModal
+        open={Boolean(captchaTarget)}
+        platformId={captchaTarget?.id || ""}
+        platformName={captchaTarget?.name || ""}
+        bridgeUrl={settings.localBridgeUrl}
+        onClose={() => setCaptchaTarget(null)}
+        onSuccess={() => {
+          notify(`${captchaTarget?.name || "平台"} 采集完成，正在刷新页面…`);
+          refreshViewData(settings, true);
+        }}
+      />
+
       <SettingsModal
         open={settingsOpen}
+        runtimePlatform={runtimePlatform}
         settings={settings}
         credentials={credentials}
         onClose={() => setSettingsOpen(false)}
@@ -353,23 +472,20 @@ export default function App() {
           setCredentials(next);
           saveLocalCredentials(next);
         }}
-        onClearCache={() => {
+        onClearCaches={() => {
           clearAllLocalCaches();
           setLedger(null);
           setLocalDocFiles([]);
-          notify("本地数据缓存已清空");
           refreshViewData(settings, true);
         }}
+        onImportOfflineSnapshot={() => refreshViewData(settings, true)}
         onNotify={notify}
       />
 
-      {/* Toast 提示 */}
       {toast && (
         <div
-          className={`fixed top-4 right-4 z-[60] max-w-sm px-4 py-3 rounded-xl shadow-lg text-xs font-medium border ${
-            toast.error
-              ? "bg-rose-50 border-rose-200 text-rose-800"
-              : "bg-slate-900 border-slate-800 text-white"
+          className={`fixed top-4 right-4 z-50 max-w-sm px-4 py-3 rounded-xl shadow-lg text-xs font-medium text-white transition ${
+            toast.error ? "bg-rose-600" : "bg-slate-900"
           }`}
         >
           {toast.msg}

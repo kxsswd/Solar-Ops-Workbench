@@ -7,13 +7,31 @@ import {
   LedgerBundle,
   PlatformCredential,
   PlatformSummary,
+  RuntimePlatform,
   StationRow,
   StationStatus,
   WeMeteringStation,
   WorkbenchSnapshot,
 } from "../types/solar";
-import { fetchGitHubEncryptedJson } from "../utils/githubSync";
-import { loadCachedLedger, loadCachedSnapshot, saveCachedLedger, saveCachedSnapshot } from "../utils/storage";
+import {
+  loadCachedLedger,
+  loadCachedRawLive,
+  loadCachedSnapshot,
+  saveCachedRawLive,
+  saveCachedSnapshot,
+} from "../utils/storage";
+
+export interface BridgeHealthInfo {
+  ok: boolean;
+  refreshing: boolean;
+  lastStartedAt?: string | null;
+  lastFinishedAt?: string | null;
+  lastError?: string | null;
+  hasSnapshot?: boolean;
+  browserDetected?: string;
+  lanUrls?: string[];
+  logs?: string[];
+}
 
 function norm(s: string): string {
   return String(s || "")
@@ -38,9 +56,6 @@ function fmtHM(iso?: string): string {
   return `${String(d.getHours()).padStart(2, "0")}:${String(d.getMinutes()).padStart(2, "0")}`;
 }
 
-/**
- * 将原始采集快照（refresh.mjs 输出）与台账（stations.json）合并为统一工作台视图数据
- */
 export function mergeRawSnapshotWithLedger(
   rawLive: any,
   ledger: LedgerBundle | null,
@@ -177,7 +192,6 @@ export function mergeRawSnapshotWithLedger(
     });
   }
 
-  // 未匹配到台账的实时站也展示出来，避免漏看告警
   let extIdx = 0;
   for (const lp of livePlatforms) {
     const pdef = PV_PLATFORMS.find((p) => p.id === lp.id);
@@ -206,7 +220,7 @@ export function mergeRawSnapshotWithLedger(
         cable: "",
         ops: "",
         phone: "",
-        note: "监控平台存在实时数据，尚未匹配到本地电站台账",
+        note: "监控平台已直采实时数据，可导入电站 Excel 台账自动关联完整信息",
         monitorText: pdef?.short || lp.id,
         docs: {},
         equipment: [],
@@ -237,7 +251,6 @@ export function mergeRawSnapshotWithLedger(
     }
   }
 
-  // 按运维优先级排序：离线 -> 告警 -> 待机 -> 正常 -> 未接入
   const statusWeight: Record<StationStatus, number> = {
     offline: 0,
     warning: 1,
@@ -310,95 +323,236 @@ export function mergeRawSnapshotWithLedger(
   };
 }
 
-export async function loadWorkbenchData(settings: AppSettings): Promise<WorkbenchSnapshot> {
-  // 1. 未来自建服务器 API 通道
+export async function ensureWindowsEmbeddedCollector(): Promise<{ ok: boolean; url: string; message: string }> {
+  try {
+    const { invoke } = await import("@tauri-apps/api/core");
+    return await invoke<{ ok: boolean; url: string; message: string }>("ensure_embedded_collector");
+  } catch (e: any) {
+    throw new Error(String(e?.message || e || "启动内置采集引擎失败"));
+  }
+}
+
+export async function fetchBridgeHealth(baseUrl: string, token?: string): Promise<BridgeHealthInfo> {
+  const clean = baseUrl.trim().replace(/\/+$/, "");
+  const headers: Record<string, string> = {};
+  if (token) headers["X-Solar-Token"] = token;
+  const res = await fetch(`${clean}/api/health`, { headers, cache: "no-store" });
+  if (!res.ok) throw new Error(`采集引擎未就绪 (HTTP ${res.status})`);
+  return (await res.json()) as BridgeHealthInfo;
+}
+
+export async function loadWorkbenchData(
+  settings: AppSettings,
+  runtimePlatform: RuntimePlatform
+): Promise<WorkbenchSnapshot> {
+  const ledger = loadCachedLedger();
+
+  // 1. 自建服务器或局域网共享地址模式
   if (settings.mode === "custom-server" && settings.serverApiUrl.trim()) {
     const base = settings.serverApiUrl.trim().replace(/\/+$/, "");
     const headers: Record<string, string> = {};
     if (settings.serverApiToken) headers["X-Solar-Token"] = settings.serverApiToken;
     const res = await fetch(`${base}/api/snapshot`, { headers, cache: "no-store" });
-    if (!res.ok) throw new Error(`自建服务器拉取失败 (HTTP ${res.status})`);
+    if (!res.ok) throw new Error(`局域网/服务器数据拉取失败 (HTTP ${res.status})`);
     const raw = await res.json();
-    const ledger = loadCachedLedger();
-    const merged = raw.stations && raw.docsMeta ? (raw as WorkbenchSnapshot) : mergeRawSnapshotWithLedger(raw, ledger, "自建服务器实时通道");
+    saveCachedRawLive(raw);
+    const merged = raw.stations && raw.docsMeta ? (raw as WorkbenchSnapshot) : mergeRawSnapshotWithLedger(raw, ledger, "局域网 / 自建服务器同步");
     saveCachedSnapshot(merged);
     return merged;
   }
 
-  // 2. 方案 B：GitHub 加密快照 + 本地台账融合
-  if (settings.mode === "hybrid-b") {
-    let ledger = loadCachedLedger();
-    if (settings.encryptPassphrase) {
-      try {
-        const remoteLedger = await fetchGitHubEncryptedJson<LedgerBundle>(settings, "stations.enc.json");
-        if (remoteLedger?.stations?.length) {
-          ledger = remoteLedger;
-          saveCachedLedger(remoteLedger);
-        }
-      } catch (e) {
-        console.warn("[sync] stations.enc.json not ready:", e);
+  // 2. Windows 桌面端：尝试读取内置本地采集引擎最新快照
+  if (runtimePlatform === "windows") {
+    try {
+      await ensureWindowsEmbeddedCollector();
+      const base = (settings.localBridgeUrl || "http://127.0.0.1:8787").trim().replace(/\/+$/, "");
+      const res = await fetch(`${base}/api/snapshot`, { cache: "no-store" });
+      if (res.ok) {
+        const raw = await res.json();
+        saveCachedRawLive(raw);
+        const merged = mergeRawSnapshotWithLedger(raw, ledger, "Windows 本机内置直采");
+        saveCachedSnapshot(merged);
+        return merged;
       }
-      try {
-        const remoteLive = await fetchGitHubEncryptedJson<any>(settings, "live-snapshot.enc.json");
-        if (remoteLive) {
-          const merged = mergeRawSnapshotWithLedger(remoteLive, ledger, "GitHub 加密快照（方案 B）");
-          saveCachedSnapshot(merged);
-          return merged;
-        }
-      } catch (e) {
-        console.warn("[sync] live-snapshot.enc.json not ready:", e);
-      }
-    }
-    if (ledger) {
-      const merged = mergeRawSnapshotWithLedger(null, ledger, "本地导入台账（等待云端/本地采集）");
-      saveCachedSnapshot(merged);
-      return merged;
+    } catch {
+      // 首次尚未采集，继续回退到缓存或演示数据
     }
   }
 
-  // 3. 兜底：本地缓存或演示快照
+  // 3. 本地缓存快照（含 Android 本机直采缓存）
+  const cachedRaw = loadCachedRawLive();
+  if (cachedRaw) {
+    const label = runtimePlatform === "android" ? "Android 手机本机直采" : "本机本地快照";
+    const merged = mergeRawSnapshotWithLedger(cachedRaw, ledger, label);
+    saveCachedSnapshot(merged);
+    return merged;
+  }
+
   const cached = loadCachedSnapshot();
   if (cached) return cached;
 
+  if (ledger) {
+    const merged = mergeRawSnapshotWithLedger(null, ledger, "本地导入台账（点击右上角即可本机直采）");
+    saveCachedSnapshot(merged);
+    return merged;
+  }
+
   const demoRes = await fetch("./data/demo-snapshot.json", { cache: "no-store" });
   const demo = (await demoRes.json()) as WorkbenchSnapshot;
+  demo.meta.sourceLabel =
+    runtimePlatform === "windows"
+      ? "演示数据（填好账号密码后点「一键本地直采」）"
+      : runtimePlatform === "android"
+      ? "演示数据（填好账号后点「手机本机直采」或卡片「内置浏览器直采」）"
+      : "演示数据（请在设置中配置局域网 Windows 地址或自建服务器）";
   return demo;
 }
 
-export async function triggerBridgeOrServerRefresh(
+/**
+ * Windows 内置采集引擎一键全平台采集（自动拉起内嵌 Node 引擎 + 同步本机凭据 + 实时轮询完成）
+ */
+export async function runWindowsEmbeddedCollection(
   settings: AppSettings,
-  creds: Record<string, PlatformCredential>
-): Promise<{ message: string }> {
-  const targetUrl =
-    settings.mode === "custom-server" && settings.serverApiUrl.trim()
-      ? settings.serverApiUrl.trim().replace(/\/+$/, "")
-      : settings.localBridgeUrl.trim().replace(/\/+$/, "");
+  creds: Record<string, PlatformCredential>,
+  onProgress?: (msg: string) => void
+): Promise<WorkbenchSnapshot> {
+  onProgress?.("正在启动内置本地采集引擎…");
+  const status = await ensureWindowsEmbeddedCollector();
+  if (!status.ok) throw new Error(status.message || "内置采集引擎未能启动");
 
-  if (!targetUrl) {
-    throw new Error("未配置本地采集桥接地址或自建服务器地址");
-  }
+  const base = (settings.localBridgeUrl || status.url || "http://127.0.0.1:8787").trim().replace(/\/+$/, "");
   const headers: Record<string, string> = { "Content-Type": "application/json" };
-  if (settings.mode === "custom-server" && settings.serverApiToken) {
-    headers["X-Solar-Token"] = settings.serverApiToken;
-  }
 
-  // 先将本机保存的凭据同步给本地桥接服务（仅限 127.0.0.1 或用户自建服务器）
   const activeCreds: Record<string, { username: string; password: string }> = {};
   for (const [pid, c] of Object.entries(creds)) {
     if (c.username || c.password) {
       activeCreds[pid] = { username: c.username, password: c.password };
     }
   }
-  if (Object.keys(activeCreds).length > 0) {
-    await fetch(`${targetUrl}/api/credentials/sync`, {
-      method: "POST",
-      headers,
-      body: JSON.stringify({ platforms: activeCreds }),
-    });
+  if (Object.keys(activeCreds).length === 0) {
+    throw new Error("请先在左下角「账号与设置」中输入至少一个光伏平台的账号和密码");
   }
 
-  const res = await fetch(`${targetUrl}/api/refresh`, { method: "POST", headers });
-  if (!res.ok) throw new Error(`触发采集失败 (HTTP ${res.status})`);
-  const data = await res.json();
-  return { message: data.message || "已启动多平台采集任务，请稍候 1~2 分钟后重新拉取快照" };
+  onProgress?.("正在同步本机账号至本地采集引擎…");
+  await fetch(`${base}/api/credentials/sync`, {
+    method: "POST",
+    headers,
+    body: JSON.stringify({ platforms: activeCreds }),
+  });
+
+  onProgress?.("正在使用本机网络并发直采各光伏平台…");
+  const startRes = await fetch(`${base}/api/refresh`, {
+    method: "POST",
+    headers,
+    body: JSON.stringify({}),
+  });
+  if (!startRes.ok) throw new Error(`启动采集失败 (HTTP ${startRes.status})`);
+
+  // 轮询直到本轮采集完成（最长 180 秒）
+  const deadline = Date.now() + 180_000;
+  while (Date.now() < deadline) {
+    await new Promise((r) => setTimeout(r, 2000));
+    const health = await fetchBridgeHealth(base);
+    if (health.logs?.length) {
+      onProgress?.(`正在直采：${health.logs[health.logs.length - 1]}`);
+    }
+    if (!health.refreshing) {
+      if (health.lastError && !health.hasSnapshot) {
+        throw new Error(`采集失败：${health.lastError}`);
+      }
+      break;
+    }
+  }
+
+  const snapRes = await fetch(`${base}/api/snapshot`, { cache: "no-store" });
+  if (!snapRes.ok) throw new Error("本轮采集未生成有效快照，请检查账号密码或平台报错明细");
+  const raw = await snapRes.json();
+  saveCachedRawLive(raw);
+
+  const ledger = loadCachedLedger();
+  const merged = mergeRawSnapshotWithLedger(raw, ledger, "Windows 本机内置直采");
+  saveCachedSnapshot(merged);
+  return merged;
+}
+
+/**
+ * Android 手机端独立直采（Rust 原生 HTTP 直连）
+ */
+export async function runAndroidNativeDirectCollect(
+  creds: Record<string, PlatformCredential>
+): Promise<WorkbenchSnapshot> {
+  const activeCreds: Record<string, { username: string; password: string }> = {};
+  for (const [pid, c] of Object.entries(creds)) {
+    if (c.username || c.password) {
+      activeCreds[pid] = { username: c.username, password: c.password };
+    }
+  }
+  if (Object.keys(activeCreds).length === 0) {
+    throw new Error("请先在设置中输入对应光伏平台的账号和密码");
+  }
+
+  const { invoke } = await import("@tauri-apps/api/core");
+  const result = await invoke<{
+    platforms: any[];
+    failures: Array<{ id: string; error: string; stage: string; durationMs: number }>;
+    refreshMessage: string;
+  }>("native_direct_collect", { credsJson: JSON.stringify(activeCreds) });
+
+  const prevRaw = loadCachedRawLive() || { meta: {}, platforms: [] };
+  const mergedPlatforms: any[] = Array.isArray(prevRaw.platforms) ? [...prevRaw.platforms] : [];
+  for (const p of result.platforms || []) {
+    const idx = mergedPlatforms.findIndex((x) => x.id === p.id);
+    const stamped = { ...p, lastUpdated: new Date().toISOString(), fetchStatus: "live" };
+    if (idx >= 0) mergedPlatforms[idx] = stamped;
+    else mergedPlatforms.push(stamped);
+  }
+
+  const nextRaw = {
+    ...prevRaw,
+    platforms: mergedPlatforms,
+    meta: {
+      ...(prevRaw.meta || {}),
+      lastRefreshAt: new Date().toISOString(),
+      refreshMessage: result.refreshMessage,
+      failures: result.failures || [],
+    },
+  };
+  saveCachedRawLive(nextRaw);
+
+  const ledger = loadCachedLedger();
+  const merged = mergeRawSnapshotWithLedger(nextRaw, ledger, "Android 手机本机直采");
+  saveCachedSnapshot(merged);
+  return merged;
+}
+
+/**
+ * 合并单平台抓取结果（用于 Android 内置浏览器直采回调）
+ */
+export function mergeSinglePlatformPayload(
+  platformId: string,
+  payload: any,
+  sourceLabel: string
+): WorkbenchSnapshot {
+  const prevRaw = loadCachedRawLive() || { meta: {}, platforms: [] };
+  const nextRaw = { ...prevRaw, meta: { ...(prevRaw.meta || {}) } };
+
+  if (platformId === "we-goodwe") {
+    nextRaw.wePlatform = payload;
+  } else {
+    const list: any[] = Array.isArray(prevRaw.platforms) ? [...prevRaw.platforms] : [];
+    const idx = list.findIndex((p) => p.id === platformId);
+    const stamped = { ...payload, id: platformId, fetchStatus: "live", lastUpdated: new Date().toISOString() };
+    if (idx >= 0) list[idx] = { ...list[idx], ...stamped };
+    else list.push(stamped);
+    nextRaw.platforms = list;
+  }
+
+  nextRaw.meta.lastRefreshAt = new Date().toISOString();
+  nextRaw.meta.failures = (nextRaw.meta.failures || []).filter((f: any) => f.id !== platformId);
+  saveCachedRawLive(nextRaw);
+
+  const ledger = loadCachedLedger();
+  const merged = mergeRawSnapshotWithLedger(nextRaw, ledger, sourceLabel);
+  saveCachedSnapshot(merged);
+  return merged;
 }

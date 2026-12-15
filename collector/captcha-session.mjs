@@ -5,22 +5,36 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 
 const ROOT = path.dirname(fileURLToPath(import.meta.url));
+const WORK_DIR = process.env.SOLAR_DATA_DIR || ROOT;
 const platform = process.argv[2];
 const id = process.argv[3] || `${platform}-${Date.now()}`;
-const STATE = path.join(ROOT, 'data', 'captcha-state.json');
-const ANSWER = path.join(ROOT, 'data', 'captcha-answer.json');
-const RESULT = path.join(ROOT, 'data', 'captcha-result.json');
-const PROGRESS = path.join(ROOT, 'data', 'captcha-progress.log');
-const SNAPSHOT = path.join(ROOT, 'data', 'snapshot.json');
-const AUTH = path.join(ROOT, 'auth');
+const STATE = path.join(WORK_DIR, 'data', 'captcha-state.json');
+const ANSWER = path.join(WORK_DIR, 'data', 'captcha-answer.json');
+const RESULT = path.join(WORK_DIR, 'data', 'captcha-result.json');
+const PROGRESS = path.join(WORK_DIR, 'data', 'captcha-progress.log');
+const SNAPSHOT = path.join(WORK_DIR, 'data', 'snapshot.json');
+const AUTH = path.join(WORK_DIR, 'auth');
+await mkdir(path.join(WORK_DIR, 'data'), { recursive: true }).catch(() => {});
+await mkdir(AUTH, { recursive: true }).catch(() => {});
 import { BROWSER_PATH } from './browser-path.mjs';
 import { recognizeCaptchaDataUrl } from './ocr.mjs';
 const CHROME = BROWSER_PATH;
 import { loadCredentials } from './secure-credentials.mjs';
-const creds = loadCredentials().platforms;
-const conf = creds[platform];
-const snapshot = JSON.parse(await readFile(SNAPSHOT, 'utf8'));
-const old = snapshot.platforms.find((p) => p.id === platform);
+const PLATFORM_DEFAULTS = {
+  zhihui: { name: '智慧光伏运营平台', url: 'http://183.131.89.230:19009/' },
+  greenpower: { name: '华鹰游艇电站网站', url: 'https://91greenpower.com/' },
+  'we-goodwe': { name: '固德威 WE 计量平台', url: 'https://we.goodwe.com/' },
+};
+const creds = loadCredentials().platforms || {};
+const conf = { ...(PLATFORM_DEFAULTS[platform] || { name: platform, url: '' }), ...(creds[platform] || {}) };
+let snapshot;
+try {
+  snapshot = JSON.parse(await readFile(SNAPSHOT, 'utf8'));
+} catch {
+  snapshot = { meta: {}, platforms: [] };
+}
+if (!Array.isArray(snapshot.platforms)) snapshot.platforms = [];
+const old = snapshot.platforms.find((p) => p.id === platform) || { id: platform, name: conf.name, stations: [] };
 
 const pad = (n) => String(n).padStart(2, '0');
 const nowIso = () => new Date(Date.now() + 8 * 3600e3).toISOString().slice(0, 19) + '+08:00';

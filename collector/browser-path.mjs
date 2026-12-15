@@ -2,7 +2,9 @@ import { existsSync, mkdirSync } from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 
-const TMP_DIR = path.join(path.dirname(fileURLToPath(import.meta.url)), "tmp");
+const __dirname = path.dirname(fileURLToPath(import.meta.url));
+const WORK_DIR = process.env.SOLAR_DATA_DIR || __dirname;
+const TMP_DIR = path.join(WORK_DIR, "tmp");
 try {
   mkdirSync(TMP_DIR, { recursive: true });
 } catch {}
@@ -37,5 +39,4 @@ const candidates =
         "/usr/bin/google-chrome-stable",
       ];
 
-// undefined allows playwright-core to automatically use its own installed Chromium (e.g., on GitHub Actions)
 export const BROWSER_PATH = candidates.find((c) => c && existsSync(c)) || undefined;

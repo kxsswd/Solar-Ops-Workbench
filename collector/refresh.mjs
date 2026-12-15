@@ -5,11 +5,12 @@ import path from 'node:path';
 import { loadCredentials } from './secure-credentials.mjs';
 
 const ROOT = path.dirname(new URL(import.meta.url).pathname.replace(/^\/([A-Za-z]:)/, '$1'));
-const SNAPSHOT = path.join(ROOT, 'data', 'snapshot.json');
-const RESULT = path.join(ROOT, 'data', 'refresh-result.json');
-const AUTH = path.join(ROOT, 'auth');
+const WORK_DIR = process.env.SOLAR_DATA_DIR || ROOT;
+const SNAPSHOT = path.join(WORK_DIR, 'data', 'snapshot.json');
+const RESULT = path.join(WORK_DIR, 'data', 'refresh-result.json');
+const AUTH = path.join(WORK_DIR, 'auth');
 
-await mkdir(path.join(ROOT, 'data'), { recursive: true }).catch(() => {});
+await mkdir(path.join(WORK_DIR, 'data'), { recursive: true }).catch(() => {});
 await mkdir(AUTH, { recursive: true }).catch(() => {});
 let CREDS = {};
 try { CREDS = loadCredentials().platforms; } catch (e) { console.error('[credentials]', e.message); }
@@ -1200,7 +1201,7 @@ if (!Array.isArray(snapshot.platforms)) snapshot.platforms = [];
 // 组串/MPPT 明细由 collect-strings.mjs 独立采集，刷新时按 SN 保留，避免整轮覆盖丢失。
 const stringCache = new Map();
 try {
-  const diskCache = JSON.parse(await readFile(path.join(ROOT, 'data', 'strings-cache.json'), 'utf8'));
+  const diskCache = JSON.parse(await readFile(path.join(WORK_DIR, 'data', 'strings-cache.json'), 'utf8'));
   for (const [sn, c] of Object.entries(diskCache || {})) {
     stringCache.set(sn, { mppt: c.mppt || [], strings: c.strings || [], collectedAt: c.at || null });
   }

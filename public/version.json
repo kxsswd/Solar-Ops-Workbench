@@ -1,7 +1,5 @@
 {
-  "version": "1.0.1",
-  "notes": "v1.0.1：新增三端应用内一键检查更新与原生安装（Windows .exe / Android FileProvider APK / iOS PWA 缓存刷新），持久化 Android 签名密钥支持后续直接覆盖升级，全面升级 Node 24 CI/CD。",
-  "release_url": "https://github.com/kxsswd/Solar-Ops-Workbench/releases/latest",
-  "windows_exe": "",
-  "android_apk": ""
+  "version": "2.0.0",
+  "tag": "v2.0.0",
+  "notes": "v2.0.0 纯本地直采架构：GitHub 仅负责编译与发版；Windows 内嵌便携采集引擎零命令行即开即采（含内置验证码弹窗与局域网共享）；Android 支持手机本机独立直采（Rust 直连 + 9 平台内置浏览器直采）。"
 }
