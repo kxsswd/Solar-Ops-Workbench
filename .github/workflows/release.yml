@@ -181,6 +181,7 @@ jobs:
           python3 - <<'PYEOF'
           import pathlib, re
 
+          import xml.etree.ElementTree as ET
           manifest_path = pathlib.Path("src-tauri/gen/android/app/src/main/AndroidManifest.xml")
           xml = manifest_path.read_text(encoding="utf-8")
           if "REQUEST_INSTALL_PACKAGES" not in xml:
@@ -189,13 +190,12 @@ jobs:
                   '    <uses-permission android:name="android.permission.REQUEST_INSTALL_PACKAGES" />\n    <application',
                   1,
               )
-          if 'android:usesCleartextTraffic="true"' not in xml:
-              xml = xml.replace(
-                  "<application",
-                  '<application android:usesCleartextTraffic="true"',
-                  1,
-              )
-          if "app_installer_paths" not in xml:
+          if "android:usesCleartextTraffic=" in xml:
+              xml = re.sub(r'android:usesCleartextTraffic="[^"]*"', 'android:usesCleartextTraffic="true"', xml, count=1)
+          else:
+              xml = xml.replace("<application", '<application android:usesCleartextTraffic="true"', 1)
+
+          if "androidx.core.content.FileProvider" not in xml:
               provider_block = '''
                   <provider
                       android:name="androidx.core.content.FileProvider"
@@ -208,6 +208,16 @@ jobs:
                   </provider>
               '''
               xml = xml.replace("</application>", provider_block + "\n    </application>", 1)
+          else:
+              # Tauri v2 already declares FileProvider pointing to @xml/file_paths; ensure cache-path updates/ is allowed
+              fp_xml = pathlib.Path("src-tauri/gen/android/app/src/main/res/xml/file_paths.xml")
+              if fp_xml.exists():
+                  fp_txt = fp_xml.read_text(encoding="utf-8")
+                  if 'path="updates/"' not in fp_txt:
+                      fp_txt = fp_txt.replace("</paths>", '    <cache-path name="updates" path="updates/" />\n</paths>', 1)
+                      fp_xml.write_text(fp_txt, encoding="utf-8")
+
+          ET.fromstring(xml)  # Verify well-formed XML before Gradle runs
           manifest_path.write_text(xml, encoding="utf-8")
 
           kt_files = list(pathlib.Path("src-tauri/gen/android/app/src/main/java").rglob("MainActivity.kt"))
