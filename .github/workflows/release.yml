@@ -68,6 +68,8 @@ jobs:
         uses: actions/upload-pages-artifact@v3
         with:
           path: dist
+      - name: Wait for Pages Artifact Indexing
+        run: sleep 5
       - name: Deploy to GitHub Pages
         id: deployment
         uses: actions/deploy-pages@v4
@@ -438,7 +440,7 @@ jobs:
       - name: Build Signed Android APK
         shell: bash
         run: |
-          npx tauri android build --apk true --target aarch64
+          npx tauri android build --apk --target aarch64
           APK_IN=$(find src-tauri/gen/android/app/build/outputs/apk/universal/release -name "*.apk" | head -n 1)
           if [[ -z "$APK_IN" ]]; then
             APK_IN=$(find src-tauri/gen/android/app/build/outputs/apk -name "*.apk" | head -n 1)
