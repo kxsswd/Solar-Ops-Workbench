@@ -36,9 +36,52 @@ export interface BridgeHealthInfo {
 function norm(s: string): string {
   return String(s || "")
     .replace(/\s+/g, "")
-    .replace(/[（）()]/g, "")
-    .replace(/分布式光伏发电项目|分布式光伏电站|分布式光伏|光伏发电项目|光伏电站|光伏项目|项目|电站|有限公司|有限责任公司|公司/g, "")
+    .replace(/[（）()\[\]【】\-_.·]/g, "")
+    .replace(/\d+(?:\.\d+)?\s*(?:mwp|kwp|mw|kw)/gi, "")
+    .replace(/自发自用余电上网|自发自用|余电上网|全额上网|分布式光伏发电项目|分布式光伏电站|分布式光伏|光伏发电项目|光伏电站|光伏项目|发电项目|项目|场站|电站|有限责任公司|股份有限公司|有限公司|公司/g, "")
     .toLowerCase();
+}
+
+function isGarbageStationName(name?: string): boolean {
+  const clean = String(name || "").replace(/\s+/g, "");
+  if (!clean) return true;
+  if (/^日一二三四五六$/.test(clean)) return true;
+  if (/^\d{5,}$/.test(clean)) return true;
+  return false;
+}
+
+function mapRawDevices(lp: any, ls: any, sid: string, stationShort: string, startIdx = 0): InverterDevice[] {
+  const pdef = PV_PLATFORMS.find((p) => p.id === lp.id);
+  const out: InverterDevice[] = [];
+  for (const d of ls.devices || []) {
+    const dStatus = normalizeDeviceStatus(d.status);
+    const safeId = `${lp.id}-${startIdx + out.length + 1}-${String(d.sn || d.name || out.length).replace(/[^A-Za-z0-9_-]/g, "-").slice(0, 42)}`;
+    out.push({
+      id: safeId,
+      sid,
+      stationShort,
+      name: d.name || "逆变器",
+      sn: d.sn || "",
+      model: d.model || "—",
+      platformId: lp.id,
+      platformShort: pdef?.short || lp.short || lp.id,
+      platformColor: pdef?.color || "#64748b",
+      platformUrl: pdef?.url || "#",
+      status: dStatus,
+      runStatus:
+        String(d.runStatus || d.statusText || "").trim() ||
+        (dStatus === "offline" ? "设备离线/通讯中断" : dStatus === "standby" ? "待机/未发电" : dStatus === "warning" ? "运行告警" : "并网运行"),
+      powerKw: Number(d.powerKw ?? d.pAc ?? 0) || 0,
+      todayKwh: Number(d.todayKwh ?? d.proToday ?? 0) || 0,
+      totalMwh: Number(((Number(d.totalKwh ?? d.proTotal ?? 0) || 0) / 1000).toFixed(2)),
+      tempC: d.tempC ?? d.temp ?? null,
+      lastSeen: String(d.updatedAt || ls.lastUpdate || "").replace("T", " ").slice(0, 16),
+      alarmCount: 0,
+      strings: Array.isArray(d.strings) ? d.strings : [],
+      stringsSource: Array.isArray(d.strings) && d.strings.length ? "platform" : "platform-not-provided",
+    });
+  }
+  return out;
 }
 
 function normalizeDeviceStatus(raw?: string): "offline" | "warning" | "standby" | "normal" {
@@ -76,17 +119,43 @@ export function mergeRawSnapshotWithLedger(
 
   for (const st of baseStations) {
     const matched: Array<{ lp: any; ls: any }> = [];
+    const stShortNorm = norm(st.short);
+    const stFullNorm = norm(st.full);
+    const stShortRaw = String(st.short || "").replace(/\s+/g, "").toLowerCase();
+
+    // 第一轮：按台账「06 监控接入」显式配置的平台与站名匹配
     for (const pm of st.platforms || []) {
       const lp = liveMap.get(pm.id);
       if (!lp) continue;
       const target = norm(pm.platName);
-      const list: any[] = lp.stations || [];
+      const list: any[] = (lp.stations || []).filter((x: any) => !isGarbageStationName(x.name));
       let ls = list.find((x) => norm(x.name) === target);
-      if (!ls) ls = list.find((x) => target && (norm(x.name).includes(target) || target.includes(norm(x.name))));
-      if (!ls) ls = list.find((x) => norm(x.name).includes(norm(st.short)));
-      if (ls) {
+      if (!ls) ls = list.find((x) => target && target.length >= 2 && (norm(x.name).includes(target) || target.includes(norm(x.name))));
+      if (!ls && stShortNorm.length >= 2) ls = list.find((x) => norm(x.name).includes(stShortNorm));
+      if (ls && !used.has(`${lp.id}::${ls.name}`)) {
         used.add(`${lp.id}::${ls.name}`);
         matched.push({ lp, ls });
+      }
+    }
+
+    // 第二轮兜底：若台账未写死监控站名或平台标识不一致，自动按电站简称/全称跨平台智能关联
+    if (!matched.length && (stShortNorm.length >= 2 || stFullNorm.length >= 3)) {
+      for (const lp of livePlatforms) {
+        const list: any[] = (lp.stations || []).filter((x: any) => !isGarbageStationName(x.name));
+        const ls = list.find((x) => {
+          if (used.has(`${lp.id}::${x.name}`)) return false;
+          const xNorm = norm(x.name);
+          const xRaw = String(x.name || "").replace(/\s+/g, "").toLowerCase();
+          if (!xNorm) return false;
+          if (stShortNorm.length >= 2 && (xNorm.includes(stShortNorm) || stShortNorm.includes(xNorm))) return true;
+          if (stShortRaw.length >= 2 && xRaw.includes(stShortRaw)) return true;
+          if (stFullNorm.length >= 3 && (xNorm.includes(stFullNorm) || stFullNorm.includes(xNorm))) return true;
+          return false;
+        });
+        if (ls) {
+          used.add(`${lp.id}::${ls.name}`);
+          matched.push({ lp, ls });
+        }
       }
     }
 
@@ -98,40 +167,13 @@ export function mergeRawSnapshotWithLedger(
     let platCapKwp = 0;
 
     for (const { lp, ls } of matched) {
-      const pdef = PV_PLATFORMS.find((p) => p.id === lp.id);
       powerKw += Number(ls.powerKw) || 0;
       todayKwh += Number(ls.todayKwh) || 0;
       alarmCount += Number(ls.alarmCount) || 0;
       platCapKwp += Number(ls.capacityKwp) || 0;
 
-      for (const d of ls.devices || []) {
-        const dStatus = normalizeDeviceStatus(d.status);
-        const safeId = `${lp.id}-${devices.length + 1}-${String(d.sn || d.name || devices.length).replace(/[^A-Za-z0-9_-]/g, "-").slice(0, 42)}`;
-        devices.push({
-          id: safeId,
-          sid: st.id,
-          stationShort: st.short,
-          name: d.name || "逆变器",
-          sn: d.sn || "",
-          model: d.model || "—",
-          platformId: lp.id,
-          platformShort: pdef?.short || lp.short || lp.id,
-          platformColor: pdef?.color || "#64748b",
-          platformUrl: pdef?.url || "#",
-          status: dStatus,
-          runStatus:
-            String(d.runStatus || d.statusText || "").trim() ||
-            (dStatus === "offline" ? "设备离线/通讯中断" : dStatus === "standby" ? "待机/未发电" : dStatus === "warning" ? "运行告警" : "并网运行"),
-          powerKw: Number(d.powerKw ?? d.pAc ?? 0) || 0,
-          todayKwh: Number(d.todayKwh ?? d.proToday ?? 0) || 0,
-          totalMwh: Number(((Number(d.totalKwh ?? d.proTotal ?? 0) || 0) / 1000).toFixed(2)),
-          tempC: d.tempC ?? d.temp ?? null,
-          lastSeen: String(d.updatedAt || ls.lastUpdate || "").replace("T", " ").slice(0, 16),
-          alarmCount: 0,
-          strings: Array.isArray(d.strings) ? d.strings : [],
-          stringsSource: Array.isArray(d.strings) && d.strings.length ? "platform" : "platform-not-provided",
-        });
-      }
+      const mappedDevs = mapRawDevices(lp, ls, st.id, st.short, devices.length);
+      devices.push(...mappedDevs);
 
       for (const a of ls.alarms || []) {
         const devName = a.device || "";
@@ -196,9 +238,12 @@ export function mergeRawSnapshotWithLedger(
   for (const lp of livePlatforms) {
     const pdef = PV_PLATFORMS.find((p) => p.id === lp.id);
     for (const ls of lp.stations || []) {
+      if (isGarbageStationName(ls.name)) continue;
       if (used.has(`${lp.id}::${ls.name}`)) continue;
       extIdx += 1;
       const id = `EXT-${lp.id}-${extIdx}`;
+      const extDevices = mapRawDevices(lp, ls, id, ls.name, 0);
+      const extOff = extDevices.filter((d) => d.status === "offline").length;
       stationRows.push({
         id,
         short: ls.name,
@@ -242,9 +287,9 @@ export function mergeRawSnapshotWithLedger(
         todayKwh: Number(ls.todayKwh) || 0,
         alarmCount: Number(ls.alarmCount) || 0,
         platCapKwp: Number(ls.capacityKwp) || 0,
-        inverters: [],
-        offlineDevices: 0,
-        totalDevices: (ls.devices || []).length,
+        inverters: extDevices,
+        offlineDevices: extOff,
+        totalDevices: extDevices.length,
         alarms: [],
         unmapped: true,
       });
@@ -262,7 +307,7 @@ export function mergeRawSnapshotWithLedger(
 
   const platformSummaries: PlatformSummary[] = PV_PLATFORMS.filter((p) => p.id !== "we-goodwe").map((pdef) => {
     const lp = liveMap.get(pdef.id);
-    const sts: any[] = lp?.stations || [];
+    const sts: any[] = (lp?.stations || []).filter((s: any) => !isGarbageStationName(s.name));
     return {
       id: pdef.id,
       short: pdef.short,
