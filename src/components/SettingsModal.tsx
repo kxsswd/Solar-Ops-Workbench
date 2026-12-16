@@ -77,7 +77,7 @@ export const SettingsModal: React.FC<Props> = ({
     setFormSettings(settings);
     setFormCreds(credentials);
     if (runtimePlatform === "windows") {
-      fetchBridgeHealth(settings.localBridgeUrl || "http://127.0.0.1:8787")
+      fetchBridgeHealth(settings.localBridgeUrl || "http://127.0.0.1:18787")
         .then(setBridgeHealth)
         .catch(() => setBridgeHealth(null));
     }
@@ -434,7 +434,7 @@ export const SettingsModal: React.FC<Props> = ({
                     <input
                       value={formSettings.serverApiUrl}
                       onChange={(e) => setFormSettings((s) => ({ ...s, serverApiUrl: e.target.value }))}
-                      placeholder="例如：http://192.168.1.100:8787 或 https://solar.yourdomain.com"
+                      placeholder="例如：http://192.168.1.100:18787 或 https://solar.yourdomain.com"
                       className="w-full text-xs bg-white border border-slate-200 rounded-lg px-2.5 py-2"
                     />
                   </div>

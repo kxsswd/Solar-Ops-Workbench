@@ -33,7 +33,8 @@ import {
   openLocalDocFile,
   pickLocalDocsFolder,
   revealLocalDocInExplorer,
-  scanLocalDocsFolder,
+  applyManualFolderBindings,
+  scanLocalDocsFolders,
 } from "./services/localDocsService";
 import {
   AppSettings,
@@ -198,7 +199,7 @@ export default function App() {
   const handleOpenCaptchaPlatform = async (platformId: string, platformName: string) => {
     try {
       await ensureWindowsEmbeddedCollector();
-      const base = (settings.localBridgeUrl || "http://127.0.0.1:8787").trim().replace(/\/+$/, "");
+      const base = (settings.localBridgeUrl || "http://127.0.0.1:18787").trim().replace(/\/+$/, "");
       const activeCreds: Record<string, { username: string; password: string }> = {};
       for (const [pid, c] of Object.entries(credentials)) {
         if (c.username || c.password) activeCreds[pid] = { username: c.username, password: c.password };
@@ -239,12 +240,23 @@ export default function App() {
     );
   };
 
-  const runDocsScan = async (rootPath: string) => {
-    if (!supportsLocalDocs || !rootPath) return;
+  const activeDocsRoots = Array.from(
+    new Set(
+      [
+        ...(Array.isArray(settings.localDocsRoots) ? settings.localDocsRoots : []),
+        ...(settings.localDocsRoot ? [settings.localDocsRoot] : []),
+      ]
+        .map((s) => s.trim())
+        .filter(Boolean)
+    )
+  );
+
+  const runDocsScan = async (roots: string[], bindings = settings.docFolderBindings) => {
+    if (!supportsLocalDocs || !roots.length) return;
     setScanningDocs(true);
     try {
       const stations = snapshot?.stations || ledger?.stations || [];
-      const res = await scanLocalDocsFolder(rootPath, stations);
+      const res = await scanLocalDocsFolders(roots, stations, bindings);
       setLocalDocFiles(res.files);
       setLocalDocsScannedAt(res.scannedAt);
       saveLocalDocsCache({
@@ -253,7 +265,7 @@ export default function App() {
         totalFiles: res.totalFiles,
         files: res.files,
       });
-      notify(`扫描完成：共扫描 ${res.totalFiles} 份文件，自动匹配 ${res.matchedFiles} 份电站资料。`);
+      notify(`扫描完成：共扫描 ${roots.length} 个目录 / ${res.totalFiles} 份文件。`);
     } catch (e: any) {
       notify(e?.message || "资料库扫描失败", true);
     } finally {
@@ -261,17 +273,48 @@ export default function App() {
     }
   };
 
-  const handlePickDocsFolder = async () => {
+  const handleAddDocsFolder = async () => {
     try {
       const dir = await pickLocalDocsFolder();
       if (!dir) return;
-      const next = { ...settings, localDocsRoot: dir };
+      const nextRoots = Array.from(new Set([...activeDocsRoots, dir]));
+      const next = { ...settings, localDocsRoot: nextRoots[0] || "", localDocsRoots: nextRoots };
       setSettings(next);
       saveSettings(next);
-      await runDocsScan(dir);
+      await runDocsScan(nextRoots, next.docFolderBindings);
     } catch (e: any) {
       notify(e?.message || "选择目录失败", true);
     }
+  };
+
+  const handleRemoveDocsFolder = async (target: string) => {
+    const nextRoots = activeDocsRoots.filter((r) => r !== target);
+    const next = { ...settings, localDocsRoot: nextRoots[0] || "", localDocsRoots: nextRoots };
+    setSettings(next);
+    saveSettings(next);
+    if (nextRoots.length) {
+      await runDocsScan(nextRoots, next.docFolderBindings);
+    } else {
+      setLocalDocFiles([]);
+      setLocalDocsScannedAt("");
+    }
+  };
+
+  const handleBindFolderToStation = (folderKey: string, stationId: string) => {
+    const nextBindings = { ...(settings.docFolderBindings || {}), [folderKey]: stationId };
+    const next = { ...settings, docFolderBindings: nextBindings };
+    setSettings(next);
+    saveSettings(next);
+    const updatedFiles = applyManualFolderBindings(localDocFiles, nextBindings);
+    setLocalDocFiles(updatedFiles);
+    saveLocalDocsCache({
+      rootPath: activeDocsRoots.join(" ; "),
+      scannedAt: localDocsScannedAt || "刚刚",
+      totalFiles: updatedFiles.length,
+      files: updatedFiles,
+    });
+    const st = (snapshot?.stations || []).find((s) => s.id === stationId);
+    notify(`已记住归属规则：「${folderKey}」→ ${st ? `${st.id} ${st.short}` : stationId}`);
   };
 
   const updatePayments = (updater: (list: PaymentItem[]) => PaymentItem[]) => {
@@ -434,12 +477,14 @@ export default function App() {
                 stations={snapshot.stations}
                 docsMeta={snapshot.docsMeta}
                 supportsLocalDocs={supportsLocalDocs}
-                localDocsRoot={settings.localDocsRoot}
+                localDocsRoots={activeDocsRoots}
                 localDocFiles={localDocFiles}
                 scannedAt={localDocsScannedAt}
                 scanning={scanningDocs}
-                onPickFolder={handlePickDocsFolder}
-                onRescanFolder={() => runDocsScan(settings.localDocsRoot)}
+                onAddFolder={handleAddDocsFolder}
+                onRemoveFolder={handleRemoveDocsFolder}
+                onRescanFolder={() => runDocsScan(activeDocsRoots)}
+                onBindFolderToStation={handleBindFolderToStation}
                 onSelectStation={setSelectedStation}
                 onOpenFile={async (absPath: string) => {
                   try {
@@ -521,8 +566,8 @@ export default function App() {
         platformName={captchaTarget?.name || ""}
         bridgeUrl={settings.localBridgeUrl}
         onClose={() => setCaptchaTarget(null)}
-        onSuccess={() => {
-          notify(`${captchaTarget?.name || "平台"} 采集完成，正在刷新页面…`);
+        onSuccess={(summary) => {
+          notify(summary || `${captchaTarget?.name || "平台"} 采集完成，正在刷新页面…`);
           refreshViewData(settings, true);
         }}
       />

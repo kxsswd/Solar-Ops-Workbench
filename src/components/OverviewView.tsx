@@ -68,19 +68,48 @@ export const OverviewView: React.FC<Props> = ({
   onSelectStation,
   onSelectInverter,
 }) => {
-  const [filter, setFilter] = useState<"all" | StationStatus>("all");
+  const [filter, setFilter] = useState<"all" | Exclude<StationStatus, "unmonitored">>("all");
+  const [selectedPlatformId, setSelectedPlatformId] = useState<string | null>(null);
   const [showDiag, setShowDiag] = useState(false);
   const [collapsedGroups, setCollapsedGroups] = useState<Record<string, boolean>>({});
 
+  // 仅保留已接入监控平台的电站用于「运行巡检」列表
+  const monitoredStations = useMemo(
+    () => snapshot.stations.filter((s) => s.status !== "unmonitored"),
+    [snapshot.stations]
+  );
+
+  // 除固德威外，逐平台核对台账登记站数 vs 实采接入站数
+  const platformCoverage = useMemo(() => {
+    return snapshot.platforms
+      .filter((p) => p.id !== "goodwe")
+      .map((p) => {
+        const expected = snapshot.stations.filter((s) =>
+          (s.platforms || []).some((pl) => pl.id === p.id)
+        );
+        const liveMatched = expected.filter((s) => s.status !== "unmonitored");
+        const missing = expected.filter((s) => s.status === "unmonitored").map((s) => s.short);
+        return {
+          id: p.id,
+          short: p.short,
+          color: p.color,
+          mode: p.mode,
+          liveStations: p.stations,
+          expectedCount: expected.length,
+          matchedCount: liveMatched.length,
+          missing,
+        };
+      });
+  }, [snapshot.platforms, snapshot.stations]);
+
   const stats = useMemo(() => {
     const capMwp = snapshot.stations.reduce((a, s) => a + (Number(s.capMwp) || 0), 0);
-    const powerKw = snapshot.stations.reduce((a, s) => a + (Number(s.powerKw) || 0), 0);
-    const todayKwh = snapshot.stations.reduce((a, s) => a + (Number(s.todayKwh) || 0), 0);
-    const offlineCount = snapshot.stations.filter((s) => s.status === "offline").length;
-    const warningCount = snapshot.stations.filter((s) => s.status === "warning").length;
-    const standbyCount = snapshot.stations.filter((s) => s.status === "standby").length;
-    const normalCount = snapshot.stations.filter((s) => s.status === "normal").length;
-    const unmonitoredCount = snapshot.stations.filter((s) => s.status === "unmonitored").length;
+    const powerKw = monitoredStations.reduce((a, s) => a + (Number(s.powerKw) || 0), 0);
+    const todayKwh = monitoredStations.reduce((a, s) => a + (Number(s.todayKwh) || 0), 0);
+    const offlineCount = monitoredStations.filter((s) => s.status === "offline").length;
+    const warningCount = monitoredStations.filter((s) => s.status === "warning").length;
+    const standbyCount = monitoredStations.filter((s) => s.status === "standby").length;
+    const normalCount = monitoredStations.filter((s) => s.status === "normal").length;
     const totalAlarms = snapshot.historyAlarms.length;
     return {
       capMwp,
@@ -90,17 +119,45 @@ export const OverviewView: React.FC<Props> = ({
       warningCount,
       standbyCount,
       normalCount,
-      unmonitoredCount,
+      monitoredCount: monitoredStations.length,
       totalAlarms,
     };
-  }, [snapshot]);
+  }, [snapshot, monitoredStations]);
 
   const filteredStations = useMemo(() => {
-    return snapshot.stations.filter((s) => {
+    return monitoredStations.filter((s) => {
+      if (selectedPlatformId && !(s.platforms || []).some((pl) => pl.id === selectedPlatformId)) {
+        return false;
+      }
       if (filter === "all") return true;
       return s.status === filter;
     });
-  }, [snapshot.stations, filter]);
+  }, [monitoredStations, filter, selectedPlatformId]);
+
+  const visibleAlarms = useMemo(() => {
+    if (!selectedPlatformId) return snapshot.historyAlarms;
+    const allowedSids = new Set(
+      monitoredStations
+        .filter((s) => (s.platforms || []).some((pl) => pl.id === selectedPlatformId))
+        .map((s) => s.id)
+    );
+    return snapshot.historyAlarms.filter((a) => !a.sid || allowedSids.has(a.sid));
+  }, [snapshot.historyAlarms, monitoredStations, selectedPlatformId]);
+
+  const selectedPlatformName = useMemo(
+    () => snapshot.platforms.find((p) => p.id === selectedPlatformId)?.short || null,
+    [snapshot.platforms, selectedPlatformId]
+  );
+
+  const handleTogglePlatformCard = (pid: string) => {
+    setSelectedPlatformId((prev) => {
+      const next = prev === pid ? null : pid;
+      if (next) {
+        setCollapsedGroups((cg) => ({ ...cg, [next]: false }));
+      }
+      return next;
+    });
+  };
 
   // 二级分类：一级按监控平台分组，二级为该平台下具体电站（按 离线 → 告警 → 待机 → 正常运行 排序）
   const platformGroups = useMemo<PlatformGroup[]>(() => {
@@ -198,15 +255,19 @@ export const OverviewView: React.FC<Props> = ({
                 快照时间：{snapshot.meta.lastRefreshAt.replace("T", " ").slice(0, 16)}
               </span>
             )}
-            {failures.length > 0 && (
-              <button
-                onClick={() => setShowDiag((v) => !v)}
-                className="inline-flex items-center gap-1 text-[11px] font-medium text-amber-700 bg-amber-50 border border-amber-200 px-2 py-0.5 rounded-full hover:bg-amber-100"
-              >
-                <AlertCircle className="w-3 h-3" />
-                {failures.length} 个平台待处理（点击查看原因）
-              </button>
-            )}
+            <button
+              onClick={() => setShowDiag((v) => !v)}
+              className={`inline-flex items-center gap-1 text-[11px] font-medium px-2.5 py-0.5 rounded-full border transition ${
+                failures.length > 0
+                  ? "text-amber-700 bg-amber-50 border-amber-200 hover:bg-amber-100"
+                  : "text-slate-600 bg-slate-100 border-slate-200 hover:bg-slate-200"
+              }`}
+            >
+              <AlertCircle className="w-3 h-3" />
+              {failures.length > 0
+                ? `${failures.length} 个平台待处理 · 接入核对`
+                : "平台接入完整度核对"}
+            </button>
           </div>
           {(collectProgress || snapshot.meta.refreshMessage) && (
             <p className="text-xs text-slate-500 mt-1.5 truncate">
@@ -241,19 +302,59 @@ export const OverviewView: React.FC<Props> = ({
         </div>
       </div>
 
-      {/* 采集诊断明细（当部分平台失败或待验证码时一键展开查看） */}
-      {showDiag && failures.length > 0 && (
-        <div className="bg-amber-50/80 border border-amber-200 rounded-2xl p-4 space-y-2">
-          <div className="text-xs font-semibold text-amber-900">本轮采集诊断明细（逐平台原因）</div>
+      {/* 采集诊断明细 + 平台接入完整度核对（除固德威外其余 7 平台） */}
+      {showDiag && (
+        <div className="bg-amber-50/80 border border-amber-200 rounded-2xl p-4 space-y-3">
+          {failures.length > 0 && (
+            <div className="space-y-1.5">
+              <div className="text-xs font-semibold text-amber-900">本轮采集诊断明细（逐平台原因）</div>
+              {failures.map((f, idx) => (
+                <div key={`${f.id}-${idx}`} className="text-xs text-amber-800 flex items-start gap-2">
+                  <span className="font-mono font-semibold uppercase bg-white/80 px-1.5 py-0.5 rounded border border-amber-200 shrink-0">
+                    {f.id}
+                  </span>
+                  <span className="break-all">{f.error}</span>
+                </div>
+              ))}
+            </div>
+          )}
           <div className="space-y-1.5">
-            {failures.map((f, idx) => (
-              <div key={`${f.id}-${idx}`} className="text-xs text-amber-800 flex items-start gap-2">
-                <span className="font-mono font-semibold uppercase bg-white/80 px-1.5 py-0.5 rounded border border-amber-200 shrink-0">
-                  {f.id}
-                </span>
-                <span className="break-all">{f.error}</span>
-              </div>
-            ))}
+            <div className="text-xs font-semibold text-slate-800">各平台电站接入核对（除固德威外）</div>
+            <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-2">
+              {platformCoverage.map((pc) => (
+                <div key={pc.id} className="bg-white border border-slate-200/80 rounded-xl p-2.5 text-xs space-y-1">
+                  <div className="flex items-center justify-between gap-2">
+                    <span className="font-semibold text-slate-800 inline-flex items-center gap-1.5">
+                      <span className="w-2 h-2 rounded-full" style={{ backgroundColor: pc.color }} />
+                      {pc.short}
+                    </span>
+                    <span
+                      className={`text-[10px] px-1.5 py-0.5 rounded font-medium ${
+                        pc.liveStations > 0 && pc.missing.length === 0
+                          ? "bg-emerald-50 text-emerald-700"
+                          : pc.liveStations > 0
+                          ? "bg-amber-50 text-amber-700"
+                          : "bg-rose-50 text-rose-700"
+                      }`}
+                    >
+                      {pc.liveStations > 0 && pc.missing.length === 0
+                        ? "已完整接入"
+                        : pc.liveStations > 0
+                        ? `待核对 ${pc.missing.length} 站`
+                        : "待采集"}
+                    </span>
+                  </div>
+                  <div className="text-[11px] text-slate-500">
+                    实采 {pc.liveStations} 站{pc.expectedCount > 0 ? ` · 台账匹配 ${pc.matchedCount}/${pc.expectedCount}` : ""}
+                  </div>
+                  {pc.missing.length > 0 && (
+                    <div className="text-[11px] text-amber-700 truncate" title={pc.missing.join("、")}>
+                      未采回：{pc.missing.join("、")}
+                    </div>
+                  )}
+                </div>
+              ))}
+            </div>
           </div>
         </div>
       )}
@@ -267,7 +368,7 @@ export const OverviewView: React.FC<Props> = ({
           </div>
           <div className="text-xl sm:text-2xl font-bold text-slate-900 mt-1.5">{stats.capMwp.toFixed(2)} MWp</div>
           <div className="text-[11px] text-slate-400 mt-1">
-            共 {snapshot.stations.length} 站 · 正常运行 {stats.normalCount} · 待机 {stats.standbyCount}
+            已接入 {stats.monitoredCount} 站（台账 {snapshot.stations.length} 站）· 运行 {stats.normalCount} · 待机 {stats.standbyCount}
           </div>
         </div>
         <div className="bg-white border border-slate-200/80 rounded-2xl p-4 shadow-xs">
@@ -302,15 +403,47 @@ export const OverviewView: React.FC<Props> = ({
 
       {/* 多平台状态卡片 */}
       <div>
-        <div className="flex items-center justify-between mb-2.5">
-          <h2 className="text-sm font-semibold text-slate-800">监控平台接入总览</h2>
+        <div className="flex items-center justify-between mb-2.5 gap-2 flex-wrap">
+          <div className="flex items-center gap-2">
+            <h2 className="text-sm font-semibold text-slate-800">监控平台接入总览</h2>
+            <span className="text-[11px] text-slate-500">点击平台卡片可筛选下方电站，再次点击恢复全部</span>
+          </div>
+          {selectedPlatformName && (
+            <button
+              type="button"
+              onClick={() => setSelectedPlatformId(null)}
+              className="text-[11px] font-semibold text-teal-700 bg-teal-50 border border-teal-200 px-2.5 py-0.5 rounded-full hover:bg-teal-100 transition"
+            >
+              当前仅看：{selectedPlatformName} × 恢复全部
+            </button>
+          )}
           {runtimePlatform === "android" && (
             <span className="text-[11px] text-teal-700">提示：点任意卡片「内置浏览器直采」可在手机独立抓取</span>
           )}
         </div>
         <div className="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-4 gap-2.5">
-          {snapshot.platforms.map((p) => (
-            <div key={p.id} className="bg-white border border-slate-200/80 rounded-xl p-3 shadow-xs flex flex-col justify-between">
+          {snapshot.platforms.map((p) => {
+            const isSelected = selectedPlatformId === p.id;
+            return (
+            <div
+              key={p.id}
+              role="button"
+              tabIndex={0}
+              onClick={() => handleTogglePlatformCard(p.id)}
+              onKeyDown={(e) => {
+                if (e.key === "Enter" || e.key === " ") {
+                  e.preventDefault();
+                  handleTogglePlatformCard(p.id);
+                }
+              }}
+              className={`bg-white border rounded-xl p-3 shadow-xs flex flex-col justify-between cursor-pointer transition select-none ${
+                isSelected
+                  ? "border-teal-600 ring-2 ring-teal-500/40"
+                  : selectedPlatformId
+                  ? "border-slate-200/80 opacity-65 hover:opacity-100"
+                  : "border-slate-200/80 hover:border-teal-400"
+              }`}
+            >
               <div>
                 <div className="flex items-center justify-between gap-2">
                   <div className="flex items-center gap-2 min-w-0">
@@ -343,7 +476,11 @@ export const OverviewView: React.FC<Props> = ({
 
               {runtimePlatform === "windows" && p.needsCaptcha && (
                 <button
-                  onClick={() => onOpenCaptchaPlatform(p.id, p.name)}
+                  type="button"
+                  onClick={(e) => {
+                    e.stopPropagation();
+                    onOpenCaptchaPlatform(p.id, p.name);
+                  }}
                   className="mt-2.5 w-full py-1.5 rounded-lg bg-teal-50 hover:bg-teal-100 text-teal-800 text-[11px] font-medium inline-flex items-center justify-center gap-1 transition"
                 >
                   <KeyRound className="w-3 h-3" />
@@ -353,7 +490,11 @@ export const OverviewView: React.FC<Props> = ({
 
               {runtimePlatform === "android" && (
                 <button
-                  onClick={() => onOpenAndroidWebCollector(p.id)}
+                  type="button"
+                  onClick={(e) => {
+                    e.stopPropagation();
+                    onOpenAndroidWebCollector(p.id);
+                  }}
                   className="mt-2.5 w-full py-1.5 rounded-lg bg-teal-50 hover:bg-teal-100 text-teal-800 text-[11px] font-medium inline-flex items-center justify-center gap-1 transition"
                 >
                   <Globe className="w-3 h-3" />
@@ -361,7 +502,8 @@ export const OverviewView: React.FC<Props> = ({
                 </button>
               )}
             </div>
-          ))}
+            );
+          })}
         </div>
       </div>
 
@@ -392,12 +534,11 @@ export const OverviewView: React.FC<Props> = ({
 
             <div className="flex items-center gap-1.5 flex-wrap">
               {[
-                { key: "all", label: `全部 (${snapshot.stations.length})` },
+                { key: "all", label: `全部已接入 (${stats.monitoredCount})` },
                 { key: "offline", label: `离线 (${stats.offlineCount})` },
                 { key: "warning", label: `告警 (${stats.warningCount})` },
                 { key: "standby", label: `待机 (${stats.standbyCount})` },
                 { key: "normal", label: `正常运行 (${stats.normalCount})` },
-                { key: "unmonitored", label: `未接入 (${stats.unmonitoredCount})` },
               ].map((t) => (
                 <button
                   key={t.key}
@@ -488,7 +629,9 @@ export const OverviewView: React.FC<Props> = ({
                               <span>功率 {fmtPower(st.powerKw)}</span>
                               <span>日发 {fmtEnergy(st.todayKwh)}</span>
                               <span className={st.totalDevices > 0 ? "text-slate-600" : "text-slate-400"}>
-                                逆变器 {st.totalDevices} 台
+                                {st.totalDevices > 0
+                                  ? `逆变器 ${st.totalDevices} 台（运行 ${st.inverters.filter((d) => d.status === "normal").length} / 待机 ${st.inverters.filter((d) => d.status === "standby").length} / 告警 ${st.inverters.filter((d) => d.status === "warning").length} / 离线 ${st.inverters.filter((d) => d.status === "offline").length}）`
+                                  : "逆变器 0 台"}
                               </span>
                             </div>
                           </div>
@@ -509,11 +652,13 @@ export const OverviewView: React.FC<Props> = ({
         {/* 告警明细 */}
         <div className="bg-white border border-slate-200/80 rounded-2xl shadow-xs overflow-hidden flex flex-col">
           <div className="p-4 border-b border-slate-100 flex items-center justify-between">
-            <h2 className="text-sm font-semibold text-slate-800">当前与近期告警</h2>
-            <span className="text-xs text-rose-600 font-semibold">{snapshot.historyAlarms.length} 条</span>
+            <h2 className="text-sm font-semibold text-slate-800">
+              当前与近期告警{selectedPlatformName ? `（${selectedPlatformName}）` : ""}
+            </h2>
+            <span className="text-xs text-rose-600 font-semibold">{visibleAlarms.length} 条</span>
           </div>
           <div className="divide-y divide-slate-100 max-h-[560px] overflow-y-auto">
-            {snapshot.historyAlarms.map((a) => {
+            {visibleAlarms.map((a) => {
               const inv = findInverterById(a.inverterId);
               const station = snapshot.stations.find((s) => s.id === a.sid);
               return (
@@ -553,7 +698,7 @@ export const OverviewView: React.FC<Props> = ({
                 </div>
               );
             })}
-            {!snapshot.historyAlarms.length && (
+            {!visibleAlarms.length && (
               <div className="p-10 text-center text-xs text-slate-400">当前无告警，全部运行正常</div>
             )}
           </div>

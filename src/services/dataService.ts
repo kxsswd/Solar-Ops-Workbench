@@ -55,10 +55,8 @@ function mapRawDevices(lp: any, ls: any, sid: string, stationShort: string, star
   const out: InverterDevice[] = [];
   for (const d of ls.devices || []) {
     const rawPow = Number(d.powerKw ?? d.pAc ?? 0) || 0;
-    let dStatus = normalizeDeviceStatus(d.status || d.runStatus);
-    if (dStatus === "normal" && rawPow <= 0 && /待机|休眠|停机|无功率|standby/i.test(String(d.runStatus || ""))) {
-      dStatus = "standby";
-    }
+    const rawRun = String(d.runStatus || d.statusText || "").trim();
+    let dStatus = normalizeDeviceStatus(d.status, rawRun, rawPow);
     const safeId = `${lp.id}-${startIdx + out.length + 1}-${String(d.sn || d.name || out.length).replace(/[^A-Za-z0-9_-]/g, "-").slice(0, 42)}`;
     out.push({
       id: safeId,
@@ -73,14 +71,20 @@ function mapRawDevices(lp: any, ls: any, sid: string, stationShort: string, star
       platformUrl: pdef?.url || "#",
       status: dStatus,
       runStatus:
-        String(d.runStatus || d.statusText || "").trim() ||
-        (dStatus === "offline" ? "设备离线/通讯中断" : dStatus === "standby" ? "待机/未发电" : dStatus === "warning" ? "运行告警" : "并网运行"),
-      powerKw: Number(d.powerKw ?? d.pAc ?? 0) || 0,
+        rawRun ||
+        (dStatus === "offline"
+          ? "离线（通讯中断）"
+          : dStatus === "warning"
+          ? "告警（存在故障/异常）"
+          : dStatus === "standby"
+          ? "待机（在线无出力）"
+          : "正常运行（并网发电）"),
+      powerKw: rawPow,
       todayKwh: Number(d.todayKwh ?? d.proToday ?? 0) || 0,
       totalMwh: Number(((Number(d.totalKwh ?? d.proTotal ?? 0) || 0) / 1000).toFixed(2)),
       tempC: d.tempC ?? d.temp ?? null,
       lastSeen: String(d.updatedAt || ls.lastUpdate || "").replace("T", " ").slice(0, 16),
-      alarmCount: 0,
+      alarmCount: dStatus === "warning" ? Math.max(1, Number(d.alarmCount) || 0) : 0,
       strings: Array.isArray(d.strings) ? d.strings : [],
       stringsSource: Array.isArray(d.strings) && d.strings.length ? "platform" : "platform-not-provided",
     });
@@ -88,11 +92,17 @@ function mapRawDevices(lp: any, ls: any, sid: string, stationShort: string, star
   return out;
 }
 
-function normalizeDeviceStatus(raw?: string): "offline" | "warning" | "standby" | "normal" {
-  const s = String(raw || "").toLowerCase();
-  if (/offline|离线|断连|通讯中断|未连接/.test(s)) return "offline";
-  if (/standby|待机/.test(s)) return "standby";
-  if (/warning|alarm|fault|故障|告警|异常/.test(s)) return "warning";
+function normalizeDeviceStatus(
+  rawStatus?: string,
+  rawRunText?: string,
+  powerKw = 0
+): "offline" | "warning" | "standby" | "normal" {
+  const combined = `${rawStatus || ""} ${rawRunText || ""}`.toLowerCase();
+  if (/offline|离线|断连|通讯中断|未连接|掉线/.test(combined)) return "offline";
+  if (/warning|alarm|fault|故障|告警|报警|异常|保护停机/.test(combined)) return "warning";
+  if (/standby|待机|休眠|停机|夜间|无功率|无出力|等待/.test(combined)) return "standby";
+  // 在线且无告警，但当前无发电出力 → 明确归为「待机」
+  if (powerKw <= 0) return "standby";
   return "normal";
 }
 
@@ -293,7 +303,7 @@ export function mergeRawSnapshotWithLedger(
       status,
       powerKw,
       todayKwh,
-      alarmCount,
+      alarmCount: alarmCount || alarms.length,
       platCapKwp: platCapKwp || st.capMwp * 1000,
       inverters: devices,
       offlineDevices: off,
@@ -327,6 +337,111 @@ export function mergeRawSnapshotWithLedger(
       const id = `EXT-${lp.id}-${extIdx}`;
       const extDevices = mapRawDevices(lp, ls, id, ls.name, 0);
       const extOff = extDevices.filter((d) => d.status === "offline").length;
+      const extWarn = extDevices.filter((d) => d.status === "warning").length;
+      const extStandby = extDevices.filter((d) => d.status === "standby").length;
+      const extPower = Number(ls.powerKw) || 0;
+      let extAlarmCount = Number(ls.alarmCount) || 0;
+
+      // 合并电站级 + 平台级告警（与台账电站逻辑保持一致，避免告警明细为空）
+      const lsNorm = norm(ls.name);
+      const platMatchedAlarms = (lp.alarms || []).filter((a: any) => {
+        const aStation = norm(a.station || "");
+        if (!aStation) return false;
+        return aStation === lsNorm || aStation.includes(lsNorm) || lsNorm.includes(aStation);
+      });
+      const extAlarms: AlarmItem[] = [];
+      const seenKey = new Set<string>();
+      for (const a of [...(ls.alarms || []), ...platMatchedAlarms]) {
+        const devName = a.device || "";
+        const msgText =
+          a.detail && a.title && !String(a.detail).includes(String(a.title))
+            ? `${a.title}（${a.detail}）`
+            : a.title || a.msg || a.detail || "运行告警";
+        const dk = `${devName}|${msgText}|${a.time || ""}`;
+        if (seenKey.has(dk)) continue;
+        seenKey.add(dk);
+        const hit = extDevices.find(
+          (d) => devName && (devName.includes(d.name) || d.name.includes(devName) || (d.sn && devName.includes(d.sn)))
+        );
+        if (hit) hit.alarmCount += 1;
+        extAlarms.push({
+          id: `${id}-a-${extAlarms.length + 1}`,
+          sid: id,
+          short: ls.name,
+          inverterId: hit?.id,
+          time: String(a.time || fmtHM(lp.lastUpdated) || "当前").replace("T", " ").slice(0, 16),
+          device: devName || `${pdef?.short || lp.id} 监测终端`,
+          msg: msgText,
+          level: a.level === "offline" ? "offline" : a.level === "warning" || a.level === "alarm" ? "warning" : "fault",
+          state: a.status || "待处理",
+        });
+      }
+
+      if (extAlarms.length === 0) {
+        if (extOff > 0) {
+          const offNames = extDevices.filter((d) => d.status === "offline").slice(0, 3).map((d) => d.name).join("、");
+          extAlarms.push({
+            id: `${id}-a-off`,
+            sid: id,
+            short: ls.name,
+            inverterId: extDevices.find((d) => d.status === "offline")?.id,
+            time: fmtHM(lp.lastUpdated),
+            device: offNames || "逆变器",
+            msg: `检测到 ${extOff} 台逆变器处于离线/通讯中断状态`,
+            level: "offline",
+            state: "待排查",
+          });
+        }
+        if (extWarn > 0) {
+          const warnDev = extDevices.find((d) => d.status === "warning");
+          extAlarms.push({
+            id: `${id}-a-warn`,
+            sid: id,
+            short: ls.name,
+            inverterId: warnDev?.id,
+            time: fmtHM(lp.lastUpdated),
+            device: warnDev?.name || "逆变器",
+            msg: `检测到 ${extWarn} 台逆变器上报运行告警（${warnDev?.runStatus || "告警"}）`,
+            level: "warning",
+            state: "待处理",
+          });
+        } else if (extAlarmCount > 0 || ls.status === "warning") {
+          extAlarms.push({
+            id: `${id}-a-plat`,
+            sid: id,
+            short: ls.name,
+            time: fmtHM(lp.lastUpdated),
+            device: pdef?.short || lp.id,
+            msg: `监控平台报告 ${extAlarmCount > 0 ? `${extAlarmCount} 项` : ""}运行告警（平台未展开逐条故障码）`,
+            level: "warning",
+            state: "待核查",
+          });
+        } else if (ls.status === "offline") {
+          extAlarms.push({
+            id: `${id}-a-st-off`,
+            sid: id,
+            short: ls.name,
+            time: fmtHM(lp.lastUpdated),
+            device: pdef?.short || lp.id,
+            msg: "整站通讯离线，请检查采集器网络或供电",
+            level: "offline",
+            state: "待排查",
+          });
+        }
+      }
+
+      let extStatus: StationStatus = "normal";
+      if ((extDevices.length > 0 && extOff === extDevices.length) || (extDevices.length === 0 && ls.status === "offline")) {
+        extStatus = "offline";
+      } else if (extOff > 0 || extWarn > 0 || extAlarmCount > 0 || ls.status === "warning" || ls.status === "offline") {
+        extStatus = "warning";
+      } else if ((extDevices.length > 0 && extStandby === extDevices.length) || (extPower <= 0 && extDevices.every((d) => d.powerKw <= 0))) {
+        extStatus = "standby";
+      }
+      if (extAlarmCount === 0 && extAlarms.length > 0) {
+        extAlarmCount = extAlarms.length;
+      }
+
       stationRows.push({
         id,
         short: ls.name,
@@ -359,21 +474,21 @@ export function mergeRawSnapshotWithLedger(
             short: pdef?.short || lp.id,
             color: pdef?.color || "#64748b",
             platName: ls.name,
-            status: ls.status === "offline" ? "offline" : ls.status === "warning" || (ls.alarmCount || 0) > 0 ? "warning" : "normal",
-            alarms: Number(ls.alarmCount) || 0,
+            status: extStatus === "offline" ? "offline" : extStatus === "warning" ? "warning" : "normal",
+            alarms: extAlarmCount,
             mode: lp.fetchStatus === "live" ? "live" : "cache",
             updated: fmtHM(lp.lastUpdated),
           },
         ],
-        status: ls.status === "offline" ? "offline" : ls.status === "warning" || (ls.alarmCount || 0) > 0 ? "warning" : "normal",
-        powerKw: Number(ls.powerKw) || 0,
+        status: extStatus,
+        powerKw: extPower,
         todayKwh: Number(ls.todayKwh) || 0,
-        alarmCount: Number(ls.alarmCount) || 0,
+        alarmCount: extAlarmCount,
         platCapKwp: Number(ls.capacityKwp) || 0,
         inverters: extDevices,
         offlineDevices: extOff,
         totalDevices: extDevices.length,
-        alarms: [],
+        alarms: extAlarms,
         unmapped: true,
       });
     }

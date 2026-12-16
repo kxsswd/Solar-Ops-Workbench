@@ -238,14 +238,34 @@ const server = http.createServer(async (req, res) => {
         stdio: ["ignore", "pipe", "pipe"],
         windowsHide: true,
       });
+      let captchaStderr = "";
+      captchaProc.stderr.on("data", (d) => {
+        captchaStderr += d.toString().slice(-500);
+      });
       captchaProc.on("close", (code) => {
         if (code === 0) {
           mergeCaptchaResultIntoSnapshot(platform);
           try {
+            let summaryMsg = "采集完成，数据已写入本地快照";
+            if (fs.existsSync(CAPTCHA_RESULT_FILE)) {
+              const resObj = JSON.parse(fs.readFileSync(CAPTCHA_RESULT_FILE, "utf8"));
+              if (resObj?.message) summaryMsg = resObj.message;
+            }
             const st = fs.existsSync(CAPTCHA_STATE_FILE) ? JSON.parse(fs.readFileSync(CAPTCHA_STATE_FILE, "utf8")) : {};
             st.status = "done";
-            st.message = "采集完成，数据已写入本地快照";
+            st.image = null;
+            st.message = summaryMsg;
             fs.writeFileSync(CAPTCHA_STATE_FILE, JSON.stringify(st, null, 2), "utf8");
+          } catch {}
+        } else {
+          try {
+            const st = fs.existsSync(CAPTCHA_STATE_FILE) ? JSON.parse(fs.readFileSync(CAPTCHA_STATE_FILE, "utf8")) : {};
+            if (st.status !== "error") {
+              st.status = "error";
+              st.image = null;
+              st.message = captchaStderr.trim() || `采集进程异常退出 (code ${code})，请重试`;
+              fs.writeFileSync(CAPTCHA_STATE_FILE, JSON.stringify(st, null, 2), "utf8");
+            }
           } catch {}
         }
         captchaProc = null;

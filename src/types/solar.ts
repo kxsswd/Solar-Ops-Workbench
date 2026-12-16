@@ -237,8 +237,10 @@ export interface AppSettings {
   // 未来购买服务器后的统一 API（预留通道）
   serverApiUrl: string;
   serverApiToken: string;
-  // Windows 专属本地资料库路径
+  // Windows 专属本地资料库路径（兼容单目录 + 支持多目录与手动归属映射）
   localDocsRoot: string;
+  localDocsRoots?: string[];
+  docFolderBindings?: Record<string, string>;
   // Windows 自动后台定时直采间隔（分钟，0 为关闭）
   autoRefreshMinutes?: number;
 }

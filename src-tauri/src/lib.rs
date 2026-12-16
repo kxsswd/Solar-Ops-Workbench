@@ -17,6 +17,10 @@ struct StationHint {
     id: String,
     short: String,
     full: String,
+    #[serde(default)]
+    project_company: String,
+    #[serde(default)]
+    owner: String,
 }
 
 #[derive(Serialize)]
@@ -82,19 +86,21 @@ fn detect_doc_code(name: &str) -> Option<String> {
         }
     }
     let rules: &[(&str, &[&str])] = &[
-        ("D01", &["立项", "备案", "核准"]),
-        ("D02", &["接入系统", "电网接入", "接网意见", "供电方案"]),
-        ("D03", &["购售电", "并网调度", "供用电合同"]),
-        ("D04", &["屋顶租赁", "屋顶协议", "场地租赁", "能源管理", "emc"]),
-        ("D05", &["设计图纸", "施工图", "竣工图", "电气主接线"]),
-        ("D06", &["组件", "逆变器", "出厂检验", "合格证", "设备清册"]),
-        ("D07", &["并网验收", "竣工验收", "启动验收"]),
-        ("D08", &["电表", "计量", "检定证书", "倍率"]),
-        ("D09", &["保险单", "财产险", "机器损坏险"]),
-        ("D10", &["epc", "总承包", "施工合同", "质保"]),
-        ("D11", &["运维协议", "运维合同", "代维"]),
-        ("D12", &["安全", "应急预案", "消防"]),
-        ("D13", &["荷载", "结构复核", "屋面鉴定"]),
+        ("D01", &["立项", "备案", "核准", "发改", "环评", "能评"]),
+        ("D02", &["接入系统", "电网接入", "接网意见", "供电方案", "接入批复"]),
+        ("D03", &["购售电", "并网调度", "供用电合同", "电费结算协议", "电网合同"]),
+        ("D04", &["屋顶租赁", "屋顶协议", "场地租赁", "能源管理", "emc", "租赁合同", "合作协议"]),
+        ("D05", &["设计图纸", "施工图", "竣工图", "电气主接线", "图纸", "cad", "dwg", "布置图"]),
+        ("D06", &["组件", "逆变器", "出厂检验", "合格证", "设备清册", "检测报告", "质保书"]),
+        ("D07", &["并网验收", "竣工验收", "启动验收", "验收报告", "验收单", "移交"]),
+        ("D08", &["电表", "计量", "检定证书", "倍率", "底码", "抄表", "互感器"]),
+        ("D09", &["保险单", "财产险", "机器损坏险", "保单", "投保"]),
+        ("D10", &["epc", "总承包", "施工合同", "工程合同", "质保金"]),
+        ("D11", &["运维协议", "运维合同", "代维", "巡检记录", "消缺", "清洗"]),
+        ("D12", &["安全", "应急预案", "消防", "防雷", "接地"]),
+        ("D13", &["荷载", "结构复核", "屋面鉴定", "加固", "厂房产权", "房产证"]),
+        ("D14", &["发票", "结算单", "电费单", "对账单", "付款"]),
+        ("D15", &["照片", "航拍", "现场图", "铭牌"]),
     ];
     let lower = name.to_lowercase();
     for (code, keywords) in rules {
@@ -109,58 +115,173 @@ fn detect_doc_code(name: &str) -> Option<String> {
 
 fn detect_station_code(rel: &str) -> Option<String> {
     let upper = rel.to_uppercase();
-    if let Some(idx) = upper.find("ZD-") {
-        let rest = &upper[idx..];
-        let code: String = rest
-            .chars()
-            .take(6)
-            .take_while(|c| c.is_ascii_alphanumeric() || *c == '-')
-            .collect();
-        if code.len() >= 5 {
-            return Some(code);
+    for pat in ["ZD-", "ZD"] {
+        if let Some(idx) = upper.find(pat) {
+            let digits: String = upper[idx + pat.len()..]
+                .chars()
+                .take(3)
+                .take_while(|c| c.is_ascii_digit())
+                .collect();
+            if digits.len() >= 2 {
+                return Some(format!("ZD-{:0>3}", digits));
+            }
         }
     }
     None
 }
 
-fn match_station_for_path(rel_path: &str, stations: &[StationHint]) -> (String, String) {
-    if let Some(code) = detect_station_code(rel_path) {
+fn normalize_station_text(s: &str) -> String {
+    let mut cleaned = String::with_capacity(s.len());
+    for c in s.to_lowercase().chars() {
+        if c.is_whitespace()
+            || matches!(
+                c,
+                '（' | '）' | '(' | ')' | '[' | ']' | '【' | '】' | '-' | '_' | '.' | '·' | '/' | '\\' | '、' | ',' | '，'
+            )
+        {
+            continue;
+        }
+        cleaned.push(c);
+    }
+    let mut out = cleaned;
+    for suffix in [
+        "分布式光伏发电项目",
+        "分布式光伏电站",
+        "分布式光伏",
+        "光伏发电项目",
+        "光伏电站",
+        "光伏项目",
+        "发电项目",
+        "有限责任公司",
+        "股份有限公司",
+        "有限公司",
+        "公司",
+        "mwp",
+        "kwp",
+        "mw",
+        "kw",
+        "一期",
+        "二期",
+        "三期",
+        "项目",
+        "场站",
+        "电站",
+        "资料库",
+        "资料",
+    ] {
+        out = out.replace(suffix, "");
+    }
+    out.chars().filter(|c| !c.is_ascii_digit()).collect()
+}
+
+fn bigram_overlap_score(haystack: &str, needle: &str) -> f64 {
+    let n_chars: Vec<char> = needle.chars().collect();
+    if n_chars.len() < 2 {
+        return 0.0;
+    }
+    let mut hits: usize = 0;
+    let total = n_chars.len() - 1;
+    for win in n_chars.windows(2) {
+        let bg: String = win.iter().collect();
+        if haystack.contains(&bg) {
+            hits += 1;
+        }
+    }
+    hits as f64 / total as f64
+}
+
+fn match_station_for_path(
+    rel_path: &str,
+    root_name: &str,
+    stations: &[StationHint],
+) -> (String, String) {
+    let full_probe = format!("{}/{}", root_name, rel_path);
+
+    if let Some(code) = detect_station_code(&full_probe) {
         if let Some(st) = stations.iter().find(|s| s.id.eq_ignore_ascii_case(&code)) {
             return (st.id.clone(), "code".to_string());
         }
         return (code, "code".to_string());
     }
-    let rel_lower = rel_path.to_lowercase();
+
+    let path_lower = full_probe.to_lowercase();
+    let path_norm = normalize_station_text(&full_probe);
+
     for st in stations {
-        let short_clean = st.short.trim().to_lowercase();
-        if short_clean.chars().count() >= 2 && rel_lower.contains(&short_clean) {
+        let short_raw = st.short.trim().to_lowercase();
+        let short_norm = normalize_station_text(&st.short);
+        if short_raw.chars().count() >= 2 && path_lower.contains(&short_raw) {
             return (st.id.clone(), "name".to_string());
         }
-        let full_clean = st.full.trim().to_lowercase();
-        if full_clean.chars().count() >= 3 && rel_lower.contains(&full_clean) {
+        if short_norm.chars().count() >= 2 && path_norm.contains(&short_norm) {
+            return (st.id.clone(), "name".to_string());
+        }
+        let full_norm = normalize_station_text(&st.full);
+        if full_norm.chars().count() >= 3 && path_norm.contains(&full_norm) {
             return (st.id.clone(), "name".to_string());
         }
     }
-    // 使用一级子目录名作为分组标识，避免未导入台账时文件不可见
-    let top_folder = rel_path.split('/').next().unwrap_or("未分类").to_string();
+
+    for st in stations {
+        let comp_norm = normalize_station_text(&st.project_company);
+        if comp_norm.chars().count() >= 3 && path_norm.contains(&comp_norm) {
+            return (st.id.clone(), "company".to_string());
+        }
+        let owner_norm = normalize_station_text(&st.owner);
+        if owner_norm.chars().count() >= 3 && path_norm.contains(&owner_norm) {
+            return (st.id.clone(), "company".to_string());
+        }
+    }
+
+    let mut best_sid: Option<String> = None;
+    let mut best_score: f64 = 0.0;
+    for st in stations {
+        let mut s_best = 0.0_f64;
+        for cand in [&st.short, &st.full, &st.owner, &st.project_company] {
+            let cn = normalize_station_text(cand);
+            if cn.chars().count() >= 2 {
+                let sc = bigram_overlap_score(&path_norm, &cn);
+                if sc > s_best {
+                    s_best = sc;
+                }
+            }
+        }
+        if s_best >= 0.65 && s_best > best_score {
+            best_score = s_best;
+            best_sid = Some(st.id.clone());
+        }
+    }
+    if let Some(sid) = best_sid {
+        return (sid, "fuzzy".to_string());
+    }
+
+    let top_folder = rel_path
+        .split('/')
+        .next()
+        .filter(|s| !s.is_empty() && !s.contains('.'))
+        .unwrap_or(if root_name.is_empty() { "未分类" } else { root_name })
+        .to_string();
     (top_folder, "folder".to_string())
 }
 
-#[tauri::command]
-fn scan_docs_folder(
-    root_path: String,
-    stations: Option<Vec<StationHint>>,
-) -> Result<ScanDocsResponse, String> {
-    let root = Path::new(&root_path);
+fn scan_single_root_into(
+    root_path: &str,
+    station_list: &[StationHint],
+    seen_paths: &mut std::collections::HashSet<String>,
+    files: &mut Vec<LocalDocFileOut>,
+    total_files: &mut usize,
+) -> Result<(), String> {
+    let root = Path::new(root_path);
     if !root.exists() || !root.is_dir() {
-        return Err("所选目录不存在或无法访问".to_string());
+        return Err(format!("目录不存在或无法访问: {}", root_path));
     }
-    let station_list = stations.unwrap_or_default();
-    let mut files = Vec::new();
-    let mut total_files: usize = 0;
+    let root_name = root
+        .file_name()
+        .map(|s| s.to_string_lossy().to_string())
+        .unwrap_or_default();
 
     for entry in WalkDir::new(root)
-        .max_depth(6)
+        .max_depth(8)
         .follow_links(false)
         .into_iter()
         .filter_map(|e| e.ok())
@@ -173,7 +294,12 @@ fn scan_docs_folder(
         if name.starts_with("~$") || name.starts_with('.') {
             continue;
         }
-        total_files += 1;
+        let abs_str = path.to_string_lossy().to_string();
+        let dedupe_key = abs_str.to_lowercase();
+        if !seen_paths.insert(dedupe_key) {
+            continue;
+        }
+        *total_files += 1;
 
         let rel_path = path
             .strip_prefix(root)
@@ -192,29 +318,85 @@ fn scan_docs_folder(
             .map(|p| p.to_string_lossy().replace('\\', "/"))
             .unwrap_or_default();
 
-        let (sid, match_type) = match_station_for_path(&rel_path, &station_list);
+        let (sid, match_type) = match_station_for_path(&rel_path, &root_name, station_list);
         let code = detect_doc_code(&name)
             .or_else(|| detect_doc_code(&rel_path))
             .unwrap_or_else(|| "其他".to_string());
 
         files.push(LocalDocFileOut {
-            id: format!("doc-{}", total_files),
+            id: format!("doc-{}", *total_files),
             sid,
             code,
             name,
             sub,
             updated: "".to_string(),
             size,
-            abs_path: path.to_string_lossy().to_string(),
+            abs_path: abs_str,
             rel_path,
             ext,
             match_type,
         });
     }
+    Ok(())
+}
 
+#[tauri::command]
+fn scan_docs_folder(
+    root_path: String,
+    stations: Option<Vec<StationHint>>,
+) -> Result<ScanDocsResponse, String> {
+    let station_list = stations.unwrap_or_default();
+    let mut files = Vec::new();
+    let mut seen_paths = std::collections::HashSet::new();
+    let mut total_files: usize = 0;
+    scan_single_root_into(&root_path, &station_list, &mut seen_paths, &mut files, &mut total_files)?;
     let matched_files = files.len();
     Ok(ScanDocsResponse {
         root_path,
+        scanned_at: "刚刚".to_string(),
+        total_files,
+        matched_files,
+        files,
+    })
+}
+
+#[tauri::command]
+fn scan_docs_folders(
+    root_paths: Vec<String>,
+    stations: Option<Vec<StationHint>>,
+) -> Result<ScanDocsResponse, String> {
+    let valid_roots: Vec<String> = root_paths
+        .into_iter()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .collect();
+    if valid_roots.is_empty() {
+        return Err("请至少添加一个本地资料库目录".to_string());
+    }
+    let station_list = stations.unwrap_or_default();
+    let mut files = Vec::new();
+    let mut seen_paths = std::collections::HashSet::new();
+    let mut total_files: usize = 0;
+    let mut ok_roots: Vec<String> = Vec::new();
+    let mut last_err = String::new();
+
+    for rp in &valid_roots {
+        match scan_single_root_into(rp, &station_list, &mut seen_paths, &mut files, &mut total_files) {
+            Ok(()) => ok_roots.push(rp.clone()),
+            Err(e) => last_err = e,
+        }
+    }
+    if ok_roots.is_empty() {
+        return Err(if last_err.is_empty() {
+            "所选目录均无法访问".to_string()
+        } else {
+            last_err
+        });
+    }
+
+    let matched_files = files.len();
+    Ok(ScanDocsResponse {
+        root_path: ok_roots.join(" ; "),
         scanned_at: "刚刚".to_string(),
         total_files,
         matched_files,
@@ -1125,6 +1307,7 @@ pub fn run() {
         .plugin(tauri_plugin_opener::init())
         .invoke_handler(tauri::generate_handler![
             scan_docs_folder,
+            scan_docs_folders,
             reveal_in_explorer,
             ensure_embedded_collector,
             bridge_http,

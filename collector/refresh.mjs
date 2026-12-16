@@ -333,7 +333,21 @@ async function collectHuawei() {
       warningCount: faultCount,
       offlineCount,
       alarmCount,
-      alarms: [],
+      alarms: stations
+        .filter((s) => s.status === 'warning' || s.status === 'offline' || (s.devices || []).some((d) => d.status === 'warning' || d.status === 'offline'))
+        .map((s) => {
+          const badDevs = (s.devices || []).filter((d) => d.status === 'warning' || d.status === 'offline');
+          return {
+            platform: '华为智能光伏',
+            station: s.name,
+            device: badDevs.length ? badDevs.slice(0, 3).map((d) => d.name).join('、') : '华为监控终端',
+            level: s.status === 'offline' ? 'offline' : 'warning',
+            title: s.status === 'offline' ? '电站断连/离线' : '电站存在运行告警',
+            detail: badDevs.length ? `异常逆变器：${badDevs.map((d) => `${d.name}(${d.runStatus || d.status})`).slice(0, 5).join('；')}` : `平台统计告警 ${alarmCount} 条`,
+            time: nowIso,
+            status: '待处理',
+          };
+        }),
       stations,
     };
   } finally { await ctx.close(); }
@@ -412,8 +426,8 @@ async function collectGrowatt() {
           name: c[3] || c[1],
           sn: c[1],
           model: c[5],
-          status: c[2].includes('在线') ? 'normal' : c[2].includes('离线') ? 'offline' : 'warning',
-          runStatus: c[2].includes('在线') ? '运行中' : c[2].includes('离线') ? '离线' : '告警',
+          status: c[2].includes('离线') ? 'offline' : /告警|故障|异常/.test(c[2]) ? 'warning' : /待机|等待|休眠/.test(c[2]) ? 'standby' : ((Number(String(c[6]).replace(/[^\d.]/g, '')) || 0) > 0 ? 'normal' : 'standby'),
+          runStatus: c[2] || '并网运行',
           pAc: (Number(String(c[6]).replace(/[^\d.]/g, '')) || 0) / 1000,
           todayKwh: Number(String(c[9]).replace(/[^\d.]/g, '')) || 0,
           totalKwh: Number(String(c[11]).replace(/[^\d.]/g, '')) || 0,
@@ -442,8 +456,22 @@ async function collectGrowatt() {
       normalCount: stations.filter((s) => s.status === 'normal').length,
       warningCount: stations.filter((s) => s.status === 'warning').length,
       offlineCount: stations.filter((s) => s.status === 'offline').length,
-      alarmCount: 0,
-      alarms: [],
+      alarmCount: stations.reduce((sum, s) => sum + (s.devices || []).filter((d) => d.status === 'warning' || d.status === 'offline').length, 0),
+      alarms: stations
+        .filter((s) => s.status === 'warning' || s.status === 'offline' || (s.devices || []).some((d) => d.status === 'warning' || d.status === 'offline'))
+        .map((s) => {
+          const badDevs = (s.devices || []).filter((d) => d.status === 'warning' || d.status === 'offline');
+          return {
+            platform: '古瑞瓦特',
+            station: s.name,
+            device: badDevs.length ? badDevs.slice(0, 3).map((d) => d.name).join('、') : '古瑞瓦特逆变器',
+            level: s.status === 'offline' ? 'offline' : 'warning',
+            title: s.status === 'offline' ? '电站离线' : '设备存在告警/离线',
+            detail: badDevs.length ? `异常设备：${badDevs.map((d) => `${d.name}(${d.runStatus || d.status})`).slice(0, 5).join('；')}` : '请核查古瑞瓦特平台告警明细',
+            time: nowIso,
+            status: '待处理',
+          };
+        }),
       stations,
     };
   } finally { await ctx.close(); }
@@ -873,8 +901,8 @@ async function collectGinlong() {
         name: r.name,
         sn: r.sn,
         model: r.inverterSeries || r.model,
-        status: r.state === 1 ? 'normal' : r.state === 0 ? 'offline' : 'warning',
-        runStatus: r.state === 1 ? '运行中' : r.state === 0 ? '离线' : '报警',
+        status: r.state === 0 ? 'offline' : r.state === 1 ? ((Number(r.pac) || 0) > 0 ? 'normal' : 'standby') : 'warning',
+        runStatus: r.state === 0 ? '离线' : r.state === 1 ? ((Number(r.pac) || 0) > 0 ? '并网运行' : '待机（无出力）') : '报警',
         pAc: Number(r.pac) || 0,
         todayKwh: Number(r.etoday1 ?? r.etoday) || 0,
         totalKwh: Number(r.etotal1 ?? r.etotal) || 0,
@@ -912,7 +940,21 @@ async function collectGinlong() {
       warningCount: stations.filter((s) => s.status === 'warning').length,
       offlineCount: stations.filter((s) => s.status === 'offline').length,
       alarmCount: alarm,
-      alarms: [],
+      alarms: stations
+        .filter((s) => s.status === 'warning' || s.status === 'offline' || (s.devices || []).some((d) => d.status === 'warning' || d.status === 'offline'))
+        .map((s) => {
+          const badDevs = (s.devices || []).filter((d) => d.status === 'warning' || d.status === 'offline');
+          return {
+            platform: '锦浪云',
+            station: s.name,
+            device: badDevs.length ? badDevs.slice(0, 3).map((d) => d.name).join('、') : '锦浪逆变器',
+            level: s.status === 'offline' ? 'offline' : 'warning',
+            title: s.status === 'offline' ? '电站离线' : '锦浪逆变器报警',
+            detail: badDevs.length ? `异常设备：${badDevs.map((d) => `${d.name}(${d.runStatus || d.status})`).slice(0, 5).join('；')}` : `平台显示报警 ${alarm} 项`,
+            time: nowIso,
+            status: '待处理',
+          };
+        }),
       stations,
       note: '已按需求排除马鞍一纺1.42MW光伏电站',
     };
@@ -1252,8 +1294,8 @@ async function collectHopewind() {
       if (result.rows?.length) {
         st.devices = result.rows.map((c) => ({
           name: c[3], sn: c[4], model: c[7] || '—',
-          status: /告警|报警/.test(c[1]) ? 'warning' : /离线/.test(c[1]) ? 'offline' : 'normal',
-          runStatus: c[1], pAc: parseFloat(c[14]) || 0,
+          status: /离线|断连/.test(c[1]) ? 'offline' : /告警|报警|故障/.test(c[1]) ? 'warning' : /待机|休眠|停机/.test(c[1]) ? 'standby' : ((parseFloat(c[14]) || 0) > 0 ? 'normal' : 'standby'),
+          runStatus: c[1] || '并网运行', pAc: parseFloat(c[14]) || 0,
           todayKwh: parseFloat(c[19]) || null, totalKwh: parseFloat(c[22]) || null,
           temp: null, updatedAt: nowIso,
         }));

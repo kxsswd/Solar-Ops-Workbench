@@ -25,6 +25,7 @@ export const StationDrawer: React.FC<Props> = ({
   onRevealFile,
 }) => {
   const [tab, setTab] = useState<"basic" | "inverters" | "alarms" | "files">("basic");
+  const [invFilter, setInvFilter] = useState<"all" | "normal" | "standby" | "warning" | "offline">("all");
 
   const stationFiles = useMemo(() => {
     if (!station) return [];
@@ -177,26 +178,52 @@ export const StationDrawer: React.FC<Props> = ({
             <div className="space-y-3">
               {station.inverters.length > 0 && (
                 <div className="grid grid-cols-4 gap-2 text-center">
-                  <div className="bg-emerald-50 border border-emerald-200 rounded-xl py-2">
+                  <button
+                    type="button"
+                    onClick={() => setInvFilter((f) => (f === "normal" ? "all" : "normal"))}
+                    className={`bg-emerald-50 border rounded-xl py-2 transition ${
+                      invFilter === "normal" ? "border-emerald-600 ring-2 ring-emerald-500/30" : "border-emerald-200"
+                    }`}
+                  >
                     <div className="text-base font-bold text-emerald-700">{onlineInverters}</div>
-                    <div className="text-[11px] text-emerald-600">正常运行</div>
-                  </div>
-                  <div className="bg-sky-50 border border-sky-200 rounded-xl py-2">
+                    <div className="text-[11px] text-emerald-700 font-medium">正常运行</div>
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setInvFilter((f) => (f === "standby" ? "all" : "standby"))}
+                    className={`bg-sky-50 border rounded-xl py-2 transition ${
+                      invFilter === "standby" ? "border-sky-600 ring-2 ring-sky-500/30" : "border-sky-200"
+                    }`}
+                  >
                     <div className="text-base font-bold text-sky-700">{standbyInverters}</div>
-                    <div className="text-[11px] text-sky-600">待机</div>
-                  </div>
-                  <div className="bg-amber-50 border border-amber-200 rounded-xl py-2">
+                    <div className="text-[11px] text-sky-700 font-medium">待机</div>
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setInvFilter((f) => (f === "warning" ? "all" : "warning"))}
+                    className={`bg-amber-50 border rounded-xl py-2 transition ${
+                      invFilter === "warning" ? "border-amber-600 ring-2 ring-amber-500/30" : "border-amber-200"
+                    }`}
+                  >
                     <div className="text-base font-bold text-amber-700">{warningInverters}</div>
-                    <div className="text-[11px] text-amber-600">告警</div>
-                  </div>
-                  <div className="bg-rose-50 border border-rose-200 rounded-xl py-2">
+                    <div className="text-[11px] text-amber-700 font-medium">告警</div>
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setInvFilter((f) => (f === "offline" ? "all" : "offline"))}
+                    className={`bg-rose-50 border rounded-xl py-2 transition ${
+                      invFilter === "offline" ? "border-rose-600 ring-2 ring-rose-500/30" : "border-rose-200"
+                    }`}
+                  >
                     <div className="text-base font-bold text-rose-700">{offlineInverters}</div>
-                    <div className="text-[11px] text-rose-600">离线</div>
-                  </div>
+                    <div className="text-[11px] text-rose-700 font-medium">离线</div>
+                  </button>
                 </div>
               )}
 
-              {station.inverters.map((inv) => (
+              {station.inverters
+                .filter((inv) => invFilter === "all" || inv.status === invFilter)
+                .map((inv) => (
                 <button
                   key={inv.id}
                   onClick={() => onSelectInverter(inv)}
@@ -251,7 +278,17 @@ export const StationDrawer: React.FC<Props> = ({
                   </div>
                 );
               })}
-              {!station.alarms.length && (
+              {!station.alarms.length && (station.status === "warning" || station.status === "offline") && (
+                <div className="bg-amber-50 border border-amber-200 rounded-xl p-3.5 text-xs text-amber-800 space-y-1">
+                  <div className="font-semibold">
+                    {station.status === "offline" ? "电站处于离线/通讯中断状态" : "平台标记该电站处于告警状态"}
+                  </div>
+                  <div>
+                    异常逆变器统计：告警 {warningInverters} 台 · 离线 {offlineInverters} 台（点击「逆变器」页签可查看逐台状态，或点击「一键本地直采」重新拉取最新告警明细）。
+                  </div>
+                </div>
+              )}
+              {!station.alarms.length && station.status !== "warning" && station.status !== "offline" && (
                 <div className="py-10 text-center text-xs text-slate-400">该电站当前无活动告警</div>
               )}
             </div>
