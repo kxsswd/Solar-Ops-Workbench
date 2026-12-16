@@ -1579,6 +1579,13 @@ if (stringCache.size) {
   console.log(`[strings] preserved ${kept} device string records`);
 }
 await writeJsonAtomic(SNAPSHOT, snapshot);
+try {
+  const { appendAlarms, recordTelemetry } = await import('./ops-store.mjs');
+  appendAlarms(snapshot, nowIso);
+  recordTelemetry(snapshot, nowIso);
+} catch (err) {
+  console.error('[ops-store] record failed:', err?.message || err);
+}
 await writeJsonAtomic(RESULT, {
   message: snapshot.meta.refreshMessage,
   warning: snapshot.meta.refreshWarning,

@@ -15,6 +15,7 @@ import {
   X,
 } from "lucide-react";
 import { DocMeta, LocalDocFile, StationRow } from "../types/solar";
+import { filterAndSortDocsFuzzy } from "../utils/fuzzySearch";
 import { fmtFileSize } from "./StatusBadge";
 
 interface Props {
@@ -75,17 +76,8 @@ export const DocsView: React.FC<Props> = ({
   const stationMap = useMemo(() => new Map(stations.map((s) => [s.id, s])), [stations]);
 
   const filteredFiles = useMemo(() => {
-    const q = search.trim().toLowerCase();
-    return localDocFiles.filter((f) => {
-      if (selectedSid !== "ALL" && f.sid !== selectedSid) return false;
-      if (!q) return true;
-      const st = stationMap.get(f.sid);
-      const dm = docMetaMap.get(f.code);
-      return [f.name, f.sid, f.code, f.sub, st?.short || "", dm?.name || ""]
-        .join(" ")
-        .toLowerCase()
-        .includes(q);
-    });
+    const base = selectedSid === "ALL" ? localDocFiles : localDocFiles.filter((f) => f.sid === selectedSid);
+    return filterAndSortDocsFuzzy(base, search, stationMap, docMetaMap);
   }, [localDocFiles, selectedSid, search, stationMap, docMetaMap]);
 
   // 二级分类树：支持「一级电站 → 二级资料类别」或「一级资料类别 → 二级电站」
@@ -282,7 +274,7 @@ export const DocsView: React.FC<Props> = ({
               type="text"
               value={search}
               onChange={(e) => setSearch(e.target.value)}
-              placeholder="搜索文件名、电站简称、D01-D28 资料类别…"
+              placeholder="模糊搜索：支持多关键词（如 越仙 合同 pdf）、乱序与简称匹配…"
               className="w-full pl-9 pr-3 py-2 text-sm bg-slate-50 border border-slate-200 rounded-xl focus:outline-none focus:ring-2 focus:ring-teal-500/30"
             />
           </div>
@@ -445,7 +437,7 @@ export const DocsView: React.FC<Props> = ({
 
           {!treeGroups.length && (
             <div className="py-12 text-center text-xs text-slate-400">
-              {localDocsRoot ? "没有匹配当前筛选条件的文件" : "请先点击上方「选取资料库文件夹」完成自动匹配"}
+              {localDocsRoots.length > 0 ? "没有匹配当前筛选条件的文件" : "请先点击上方「选取资料库文件夹」完成自动匹配"}
             </div>
           )}
         </div>

@@ -1,6 +1,6 @@
 [package]
 name = "solar-ops-workbench"
-version = "1.0.7"
+version = "1.0.8"
 description = "光伏运维工作台 - 跨平台本地直采与多端同步软件"
 authors = ["kxsswd"]
 edition = "2021"

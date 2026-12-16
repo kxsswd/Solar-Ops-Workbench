@@ -6,6 +6,7 @@ import { spawn } from "node:child_process";
 import { fileURLToPath } from "node:url";
 import { saveLocalCredentials } from "./secure-credentials.mjs";
 import { BROWSER_PATH } from "./browser-path.mjs";
+import { appendAlarms, readAlarmHistory, recordTelemetry, readTelemetryHistory } from "./ops-store.mjs";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const WORK_DIR = process.env.SOLAR_DATA_DIR || __dirname;
@@ -106,6 +107,10 @@ function mergeCaptchaResultIntoSnapshot(platform) {
     snap.meta.lastRefreshAt = resObj.fetchedAt || new Date().toISOString();
     snap.meta.generatedAt = snap.meta.lastRefreshAt;
     fs.writeFileSync(SNAPSHOT_FILE, JSON.stringify(snap, null, 2), "utf8");
+    try {
+      appendAlarms(snap, snap.meta.lastRefreshAt);
+      recordTelemetry(snap, snap.meta.lastRefreshAt);
+    } catch {}
   } catch (e) {
     pushLog(`[captcha-merge] ${e.message}`);
   }
@@ -148,6 +153,10 @@ const server = http.createServer(async (req, res) => {
       return sendJson(res, 404, { ok: false, error: "尚无本地采集快照，请先点击一键本地直采" });
     }
     const raw = JSON.parse(fs.readFileSync(SNAPSHOT_FILE, "utf8"));
+    try {
+      raw.alarmHistory = readAlarmHistory({ days: 90, limit: 1200 }).records;
+      raw.telemetryHistory = readTelemetryHistory();
+    } catch {}
     return sendJson(res, 200, raw);
   }
 

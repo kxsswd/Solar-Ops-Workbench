@@ -1,6 +1,6 @@
 import { RuntimePlatform } from "../types/solar";
 
-export const APP_VERSION = "1.0.7";
+export const APP_VERSION = "1.0.8";
 export const DEFAULT_UPDATE_REPO = "kxsswd/Solar-Ops-Workbench";
 export const DEFAULT_BROWSER_MIRROR = "https://ghfast.top/";
 

@@ -1,13 +1,17 @@
 import React, { useMemo, useState } from "react";
-import { AlertTriangle, Cpu, ExternalLink, FileText, FolderOpen, Info, X } from "lucide-react";
-import { DocMeta, InverterDevice, LocalDocFile, StationRow } from "../types/solar";
+import { AlertTriangle, Cpu, ExternalLink, FileText, FolderOpen, Info, Search, TrendingUp, X } from "lucide-react";
+import { DocMeta, InverterDevice, LocalDocFile, StationRow, TelemetryHistoryStore } from "../types/solar";
+import { diagnoseDeviceOrStation } from "../utils/faultDiagnosis";
+import { filterAndSortDocsFuzzy } from "../utils/fuzzySearch";
 import { fmtEnergy, fmtFileSize, fmtPower, StatusBadge } from "./StatusBadge";
+import { ChartPoint, PowerCurveChart } from "./TelemetryCharts";
 
 interface Props {
   station: StationRow | null;
   docsMeta: DocMeta[];
   supportsLocalDocs: boolean;
   localFiles: LocalDocFile[];
+  telemetryHistory: TelemetryHistoryStore;
   onClose: () => void;
   onSelectInverter: (inv: InverterDevice) => void;
   onOpenFile: (absPath: string) => void;
@@ -19,6 +23,7 @@ export const StationDrawer: React.FC<Props> = ({
   docsMeta,
   supportsLocalDocs,
   localFiles,
+  telemetryHistory,
   onClose,
   onSelectInverter,
   onOpenFile,
@@ -26,13 +31,25 @@ export const StationDrawer: React.FC<Props> = ({
 }) => {
   const [tab, setTab] = useState<"basic" | "inverters" | "alarms" | "files">("basic");
   const [invFilter, setInvFilter] = useState<"all" | "normal" | "standby" | "warning" | "offline">("all");
+  const [fileQuery, setFileQuery] = useState("");
+
+  const docMetaMap = useMemo(() => new Map(docsMeta.map((d) => [d.code, d])), [docsMeta]);
+  const stationMap = useMemo(() => (station ? new Map([[station.id, station]]) : new Map()), [station]);
 
   const stationFiles = useMemo(() => {
     if (!station) return [];
-    return localFiles.filter((f) => f.sid === station.id);
-  }, [station, localFiles]);
+    const base = localFiles.filter((f) => f.sid === station.id);
+    return filterAndSortDocsFuzzy(base, fileQuery, stationMap, docMetaMap);
+  }, [station, localFiles, fileQuery, stationMap, docMetaMap]);
 
-  const docMetaMap = useMemo(() => new Map(docsMeta.map((d) => [d.code, d.name])), [docsMeta]);
+  const stationPowerPoints = useMemo<ChartPoint[]>(() => {
+    if (!station) return [];
+    return (telemetryHistory.samples || []).map((pt) => ({
+      label: pt.t.slice(11, 16),
+      fullLabel: pt.t,
+      value: Number(pt.stations?.[station.id] ?? pt.stations?.[station.short] ?? pt.stations?.[station.full] ?? 0) || 0,
+    }));
+  }, [station, telemetryHistory.samples]);
 
   if (!station) return null;
 
@@ -96,7 +113,7 @@ export const StationDrawer: React.FC<Props> = ({
             }`}
           >
             <Info className="w-3.5 h-3.5" />
-            基础资料
+            基础资料与曲线
           </button>
           <button
             onClick={() => setTab("inverters")}
@@ -114,7 +131,7 @@ export const StationDrawer: React.FC<Props> = ({
             }`}
           >
             <AlertTriangle className={`w-3.5 h-3.5 ${station.alarms.length > 0 ? "text-rose-500" : ""}`} />
-            告警明细 ({station.alarms.length})
+            告警诊断 ({station.alarms.length})
           </button>
           {supportsLocalDocs && (
             <button
@@ -133,6 +150,15 @@ export const StationDrawer: React.FC<Props> = ({
         <div className="flex-1 overflow-y-auto p-4 sm:p-5 space-y-5 safe-bottom">
           {tab === "basic" && (
             <>
+              {/* 单电站功率曲线 */}
+              <div className="space-y-2">
+                <div className="flex items-center gap-1.5 text-xs font-semibold text-slate-800">
+                  <TrendingUp className="w-3.5 h-3.5 text-teal-700" />
+                  <span>{station.short} 实时功率曲线</span>
+                </div>
+                <PowerCurveChart points={stationPowerPoints} height={175} accentColor="#0f766e" />
+              </div>
+
               <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5 text-xs">
                 {infoRows.map(([k, v]) => (
                   <div key={k} className="bg-slate-50 rounded-xl p-2.5 border border-slate-100">
@@ -223,31 +249,38 @@ export const StationDrawer: React.FC<Props> = ({
 
               {station.inverters
                 .filter((inv) => invFilter === "all" || inv.status === invFilter)
-                .map((inv) => (
-                <button
-                  key={inv.id}
-                  onClick={() => onSelectInverter(inv)}
-                  className="w-full text-left bg-slate-50 hover:bg-teal-50/40 border border-slate-200/80 rounded-xl p-3 transition"
-                >
-                  <div className="flex items-center justify-between gap-2">
-                    <span className="text-sm font-semibold text-slate-900">{inv.name}</span>
-                    <StatusBadge status={inv.status} small />
-                  </div>
-                  <div className="text-xs text-slate-500 mt-1 flex items-center justify-between flex-wrap gap-2">
-                    <span>SN: {inv.sn || "—"} · {inv.model}</span>
-                    <span>功率 {fmtPower(inv.powerKw)} · 日发 {fmtEnergy(inv.todayKwh)}</span>
-                  </div>
-                  <div className="text-[11px] text-slate-400 mt-1 flex items-center justify-between">
-                    <span>状态说明：{inv.runStatus}</span>
-                    {inv.lastSeen && <span>更新 {inv.lastSeen}</span>}
-                  </div>
-                </button>
-              ))}
+                .map((inv) => {
+                  const diag = diagnoseDeviceOrStation(inv.status, inv.runStatus, {
+                    powerKw: inv.powerKw,
+                    tempC: inv.tempC,
+                    alarmCount: inv.alarmCount,
+                  });
+                  return (
+                    <button
+                      key={inv.id}
+                      onClick={() => onSelectInverter(inv)}
+                      className="w-full text-left bg-slate-50 hover:bg-teal-50/40 border border-slate-200/80 rounded-xl p-3 transition space-y-1"
+                    >
+                      <div className="flex items-center justify-between gap-2">
+                        <span className="text-sm font-semibold text-slate-900">{inv.name}</span>
+                        <StatusBadge status={inv.status} small />
+                      </div>
+                      <div className="text-xs text-slate-500 flex items-center justify-between flex-wrap gap-2">
+                        <span>SN: {inv.sn || "—"} · {inv.model}</span>
+                        <span>功率 {fmtPower(inv.powerKw)} · 日发 {fmtEnergy(inv.todayKwh)}</span>
+                      </div>
+                      <div className="text-[11px] text-slate-600 flex items-center justify-between gap-2">
+                        <span className="truncate">{diag.title}：{diag.summary}</span>
+                        <span className="text-teal-700 font-medium shrink-0">曲线与排查 →</span>
+                      </div>
+                    </button>
+                  );
+                })}
               {!station.inverters.length && (
                 <div className="py-10 px-4 text-center text-xs text-slate-500 bg-slate-50 rounded-2xl border border-slate-200/80 space-y-1.5">
                   <div className="font-semibold text-slate-700">当前快照暂无逐台逆变器明细</div>
                   <p className="text-slate-400">
-                    可能原因：该电站所属监控平台本轮设备页未加载完成或尚未采集。请点击主界面「一键本地直采」重新拉取。
+                    请点击主界面对应平台的「输入验证码采集」或「一键本地直采」重新拉取最新逆变器列表。
                   </p>
                 </div>
               )}
@@ -255,14 +288,31 @@ export const StationDrawer: React.FC<Props> = ({
           )}
 
           {tab === "alarms" && (
-            <div className="space-y-2.5">
+            <div className="space-y-3">
               {station.alarms.map((a) => {
                 const hitInv = a.inverterId ? station.inverters.find((d) => d.id === a.inverterId) : undefined;
+                const diag = diagnoseDeviceOrStation(a.level === "offline" ? "offline" : "warning", a.msg);
                 return (
-                  <div key={a.id} className="bg-rose-50/50 border border-rose-200/80 rounded-xl p-3.5 space-y-1">
+                  <div key={a.id} className="bg-rose-50/50 border border-rose-200/80 rounded-xl p-3.5 space-y-2">
                     <div className="flex items-center justify-between gap-2">
-                      <span className="text-xs font-semibold text-rose-800">{a.msg}</span>
+                      <span className="text-xs font-bold text-rose-800">{diag.title}</span>
                       <span className="text-[11px] text-slate-500 shrink-0">{a.time}</span>
+                    </div>
+                    <div className="text-xs text-slate-800">{a.msg}</div>
+                    <div className="text-[11px] text-slate-600">{diag.summary}</div>
+                    <div className="bg-white border border-rose-200 rounded-lg p-2.5 text-[11px] space-y-1.5">
+                      <div>
+                        <span className="font-semibold text-amber-800">可能原由：</span>
+                        <ul className="list-disc pl-4 text-slate-700 mt-0.5 space-y-0.5">
+                          {diag.causes.map((c, i) => <li key={i}>{c}</li>)}
+                        </ul>
+                      </div>
+                      <div>
+                        <span className="font-semibold text-teal-800">建议排查与解决方案：</span>
+                        <ul className="list-disc pl-4 text-slate-700 mt-0.5 space-y-0.5">
+                          {diag.solutions.map((s, i) => <li key={i}>{s}</li>)}
+                        </ul>
+                      </div>
                     </div>
                     <div className="text-xs text-slate-600 flex items-center justify-between gap-2">
                       <span>设备：{a.device || "电站级告警"} · 状态：{a.state}</span>
@@ -284,7 +334,7 @@ export const StationDrawer: React.FC<Props> = ({
                     {station.status === "offline" ? "电站处于离线/通讯中断状态" : "平台标记该电站处于告警状态"}
                   </div>
                   <div>
-                    异常逆变器统计：告警 {warningInverters} 台 · 离线 {offlineInverters} 台（点击「逆变器」页签可查看逐台状态，或点击「一键本地直采」重新拉取最新告警明细）。
+                    异常逆变器统计：告警 {warningInverters} 台 · 离线 {offlineInverters} 台（点击「逆变器」页签可查看逐台详细诊断）。
                   </div>
                 </div>
               )}
@@ -295,43 +345,68 @@ export const StationDrawer: React.FC<Props> = ({
           )}
 
           {tab === "files" && supportsLocalDocs && (
-            <div className="space-y-2">
-              {stationFiles.map((f) => (
-                <div key={f.id} className="bg-slate-50 border border-slate-200/70 rounded-xl p-3 flex items-center justify-between gap-2">
-                  <div className="min-w-0">
-                    <div className="flex items-center gap-1.5">
-                      <span className="px-1.5 py-0.5 rounded bg-teal-100 text-teal-800 font-mono text-[10px] font-semibold">
-                        {f.code}
-                      </span>
-                      <span className="text-xs font-medium text-slate-900 truncate">{f.name}</span>
+            <div className="space-y-3">
+              {/* 站内本地资料模糊搜索框 */}
+              <div className="relative">
+                <Search className="w-4 h-4 text-slate-400 absolute left-3 top-1/2 -translate-y-1/2" />
+                <input
+                  type="text"
+                  value={fileQuery}
+                  onChange={(e) => setFileQuery(e.target.value)}
+                  placeholder="模糊搜索本电站文件（支持多关键词、乱序、简称，如：合同 pdf / 并网图）…"
+                  className="w-full pl-9 pr-8 py-2 text-xs bg-white border border-slate-300 rounded-xl focus:outline-none focus:ring-2 focus:ring-teal-500/30"
+                />
+                {fileQuery && (
+                  <button
+                    type="button"
+                    onClick={() => setFileQuery("")}
+                    className="absolute right-2.5 top-1/2 -translate-y-1/2 text-slate-400 hover:text-slate-700"
+                  >
+                    <X className="w-3.5 h-3.5" />
+                  </button>
+                )}
+              </div>
+
+              <div className="space-y-2">
+                {stationFiles.map((f) => (
+                  <div key={f.id} className="bg-slate-50 border border-slate-200/70 rounded-xl p-3 flex items-center justify-between gap-2">
+                    <div className="min-w-0">
+                      <div className="flex items-center gap-1.5">
+                        <span className="px-1.5 py-0.5 rounded bg-teal-100 text-teal-800 font-mono text-[10px] font-semibold">
+                          {f.code}
+                        </span>
+                        <span className="text-xs font-medium text-slate-900 truncate">{f.name}</span>
+                      </div>
+                      <div className="text-[11px] text-slate-400 mt-0.5">
+                        {docMetaMap.get(f.code)?.name || "其他"} · {fmtFileSize(f.size)} · {f.updated}
+                      </div>
                     </div>
-                    <div className="text-[11px] text-slate-400 mt-0.5">
-                      {docMetaMap.get(f.code) || "其他"} · {fmtFileSize(f.size)} · {f.updated}
+                    <div className="flex items-center gap-1 shrink-0">
+                      <button
+                        onClick={() => onOpenFile(f.absPath)}
+                        className="px-2 py-1 rounded-lg bg-teal-600 text-white text-[11px] inline-flex items-center gap-1"
+                      >
+                        <ExternalLink className="w-3 h-3" />
+                        打开
+                      </button>
+                      <button
+                        onClick={() => onRevealFile(f.absPath)}
+                        className="px-2 py-1 rounded-lg bg-slate-200 text-slate-700 text-[11px] inline-flex items-center gap-1"
+                      >
+                        <FolderOpen className="w-3 h-3" />
+                        定位
+                      </button>
                     </div>
                   </div>
-                  <div className="flex items-center gap-1 shrink-0">
-                    <button
-                      onClick={() => onOpenFile(f.absPath)}
-                      className="px-2 py-1 rounded-lg bg-teal-600 text-white text-[11px] inline-flex items-center gap-1"
-                    >
-                      <ExternalLink className="w-3 h-3" />
-                      打开
-                    </button>
-                    <button
-                      onClick={() => onRevealFile(f.absPath)}
-                      className="px-2 py-1 rounded-lg bg-slate-200 text-slate-700 text-[11px] inline-flex items-center gap-1"
-                    >
-                      <FolderOpen className="w-3 h-3" />
-                      定位
-                    </button>
+                ))}
+                {!stationFiles.length && (
+                  <div className="py-10 text-center text-xs text-slate-400">
+                    {fileQuery
+                      ? `未找到匹配「${fileQuery}」的本地资料文件`
+                      : `未在当前绑定的本地资料库中匹配到 ${station.id}（${station.short}）的文件`}
                   </div>
-                </div>
-              ))}
-              {!stationFiles.length && (
-                <div className="py-10 text-center text-xs text-slate-400">
-                  未在当前绑定的本地资料库中匹配到 {station.id}（{station.short}）的文件
-                </div>
-              )}
+                )}
+              </div>
             </div>
           )}
         </div>

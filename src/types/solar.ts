@@ -94,6 +94,8 @@ export interface AlarmItem {
   sid?: string;
   short?: string;
   inverterId?: string;
+  platformId?: string;
+  platformShort?: string;
   time: string;
   startTime?: string;
   endTime?: string;
@@ -101,6 +103,47 @@ export interface AlarmItem {
   msg: string;
   level: "fault" | "warning" | "offline";
   state: string;
+}
+
+export interface HistoricalAlarmRecord {
+  id: string;
+  key: string;
+  sid?: string;
+  short?: string;
+  inverterId?: string;
+  platformId?: string;
+  platformShort?: string;
+  device: string;
+  msg: string;
+  level: "fault" | "warning" | "offline";
+  firstSeenAt: string;
+  lastSeenAt: string;
+  resolvedAt?: string;
+  active: boolean;
+}
+
+export interface PowerSamplePoint {
+  t: string; // YYYY-MM-DD HH:mm
+  ts: number;
+  totalKw: number;
+  stations: Record<string, number>;
+  inverters?: Record<string, number>;
+}
+
+export interface DailyEnergyRecord {
+  totalKwh: number;
+  stations: Record<string, number>;
+}
+
+export interface ManualMonthlyEnergyRecord {
+  totalKwh: number;
+  stations?: Record<string, number>;
+}
+
+export interface TelemetryHistoryStore {
+  samples: PowerSamplePoint[];
+  dailyEnergy: Record<string, DailyEnergyRecord>; // key: YYYY-MM-DD
+  manualMonthlyEnergy: Record<string, ManualMonthlyEnergyRecord>; // key: YYYY-MM
 }
 
 export interface StationRow {
@@ -213,6 +256,7 @@ export interface WorkbenchSnapshot {
   docsMeta: DocMeta[];
   stations: StationRow[];
   historyAlarms: AlarmItem[];
+  alarmHistory?: HistoricalAlarmRecord[];
   weMetering: Record<string, WeMeteringStation>;
   payments: PaymentItem[];
 }

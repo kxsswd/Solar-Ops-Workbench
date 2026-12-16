@@ -44,6 +44,7 @@ import {
   PaymentItem,
   PlatformCredential,
   StationRow,
+  TelemetryHistoryStore,
   WorkbenchSnapshot,
 } from "./types/solar";
 import {
@@ -58,9 +59,11 @@ import {
   loadLocalCredentials,
   loadLocalDocsCache,
   loadSettings,
+  loadTelemetryHistory,
   saveCachedLedger,
   saveLocalCredentials,
   saveLocalDocsCache,
+  saveManualMonthlyEnergy,
   saveSettings,
 } from "./utils/storage";
 
@@ -97,6 +100,7 @@ export default function App() {
   const [credentials, setCredentials] = useState<Record<string, PlatformCredential>>(() => loadLocalCredentials());
   const [ledger, setLedger] = useState<LedgerBundle | null>(() => loadCachedLedger());
   const [snapshot, setSnapshot] = useState<WorkbenchSnapshot | null>(null);
+  const [telemetryHistory, setTelemetryHistory] = useState<TelemetryHistoryStore>(() => loadTelemetryHistory());
   const [loading, setLoading] = useState(false);
   const [collectProgress, setCollectProgress] = useState("");
 
@@ -124,6 +128,7 @@ export default function App() {
       try {
         const data = await loadWorkbenchData(cfg, runtimePlatform);
         setSnapshot(data);
+        setTelemetryHistory(loadTelemetryHistory());
         if (!silent) notify(`数据已加载（${data.meta.sourceLabel}）`);
       } catch (e: any) {
         notify(e?.message || "拉取数据失败，已保留本地缓存", true);
@@ -149,6 +154,7 @@ export default function App() {
         const parsed = JSON.parse(payloadJson);
         const merged = mergeSinglePlatformPayload(platformId, parsed, "Android 手机本机直采");
         setSnapshot(merged);
+        setTelemetryHistory(loadTelemetryHistory());
         const pdef = PV_PLATFORMS.find((p) => p.id === platformId);
         notify(`${pdef?.name || platformId} 直采成功，页面已更新`);
       } catch (e: any) {
@@ -170,11 +176,13 @@ export default function App() {
           setCollectProgress(msg);
         });
         setSnapshot(merged);
+        setTelemetryHistory(loadTelemetryHistory());
         notify("本机全平台直采完成，页面已更新");
       } else if (runtimePlatform === "android") {
         setCollectProgress("正在通过手机本机网络直连采集…");
         const merged = await runAndroidNativeDirectCollect(credentials);
         setSnapshot(merged);
+        setTelemetryHistory(loadTelemetryHistory());
         notify("手机直采完成，其余加密平台可点卡片「内置浏览器直采」");
       } else {
         await refreshViewData(settings, false);
@@ -448,6 +456,12 @@ export default function App() {
             {nav === "overview" && (
               <OverviewView
                 snapshot={snapshot}
+                telemetryHistory={telemetryHistory}
+                onSaveManualMonthly={(monthKey, kwh, sid) => {
+                  const next = saveManualMonthlyEnergy(monthKey, kwh, sid);
+                  setTelemetryHistory(next);
+                  notify(`已保存 ${monthKey} 发电量补录记录`);
+                }}
                 runtimePlatform={runtimePlatform}
                 loading={loading}
                 collectProgress={collectProgress}
@@ -552,13 +566,18 @@ export default function App() {
         docsMeta={snapshot?.docsMeta || []}
         supportsLocalDocs={supportsLocalDocs}
         localFiles={localDocFiles}
+        telemetryHistory={telemetryHistory}
         onClose={() => setSelectedStation(null)}
         onSelectInverter={(inv) => setSelectedInverter(inv)}
         onOpenFile={(absPath: string) => openLocalDocFile(absPath).catch((e) => notify(String(e), true))}
         onRevealFile={(absPath: string) => revealLocalDocInExplorer(absPath).catch((e) => notify(String(e), true))}
       />
 
-      <InverterModal inverter={selectedInverter} onClose={() => setSelectedInverter(null)} />
+      <InverterModal
+        inverter={selectedInverter}
+        telemetryHistory={telemetryHistory}
+        onClose={() => setSelectedInverter(null)}
+      />
 
       <CaptchaModal
         open={Boolean(captchaTarget)}

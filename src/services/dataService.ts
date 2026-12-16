@@ -17,6 +17,8 @@ import {
   loadCachedLedger,
   loadCachedRawLive,
   loadCachedSnapshot,
+  mergeAndSaveAlarmHistory,
+  recordTelemetrySnapshot,
   saveCachedRawLive,
   saveCachedSnapshot,
 } from "../utils/storage";
@@ -215,6 +217,8 @@ export function mergeRawSnapshotWithLedger(
           sid: st.id,
           short: st.short,
           inverterId: hit?.id,
+          platformId: lp.id,
+          platformShort: lp.short || lp.id,
           time: String(a.time || fmtHM(lp.lastUpdated) || "当前").replace("T", " ").slice(0, 16),
           device: devName || `${lp.short || lp.id} 监测终端`,
           msg: msgText,
@@ -298,6 +302,29 @@ export function mergeRawSnapshotWithLedger(
       }
     }
 
+    if ((status === "warning" || status === "offline") && alarms.length === 0) {
+      const firstPlat = matched[0]?.lp;
+      const badDev = devices.find((d) => d.status === "warning" || d.status === "offline");
+      alarms.push({
+        id: `${st.id}-a-auto`,
+        sid: st.id,
+        short: st.short,
+        inverterId: badDev?.id,
+        platformId: firstPlat?.id,
+        platformShort: firstPlat?.short || firstPlat?.id,
+        time: fmtHM(firstPlat?.lastUpdated || rawLive?.meta?.lastRefreshAt),
+        device: badDev?.name || firstPlat?.short || "监控终端",
+        msg:
+          status === "offline"
+            ? `整站通讯离线（离线逆变器 ${off}/${devices.length || 1} 台）`
+            : badDev
+            ? `逆变器 ${badDev.name} 状态异常（${badDev.runStatus}），共 ${warn} 台告警 / ${off} 台离线`
+            : `监控平台报告 ${alarmCount || 1} 项运行告警，请核查逆变器与并网状态`,
+        level: status === "offline" ? "offline" : "warning",
+        state: "待处理",
+      });
+    }
+
     stationRows.push({
       ...st,
       status,
@@ -369,6 +396,8 @@ export function mergeRawSnapshotWithLedger(
           sid: id,
           short: ls.name,
           inverterId: hit?.id,
+          platformId: lp.id,
+          platformShort: pdef?.short || lp.id,
           time: String(a.time || fmtHM(lp.lastUpdated) || "当前").replace("T", " ").slice(0, 16),
           device: devName || `${pdef?.short || lp.id} 监测终端`,
           msg: msgText,
@@ -442,6 +471,28 @@ export function mergeRawSnapshotWithLedger(
         extAlarmCount = extAlarms.length;
       }
 
+      if ((extStatus === "warning" || extStatus === "offline") && extAlarms.length === 0) {
+        const badDev = extDevices.find((d) => d.status === "warning" || d.status === "offline");
+        extAlarms.push({
+          id: `${id}-a-auto`,
+          sid: id,
+          short: ls.name,
+          inverterId: badDev?.id,
+          platformId: lp.id,
+          platformShort: pdef?.short || lp.id,
+          time: fmtHM(lp.lastUpdated || rawLive?.meta?.lastRefreshAt),
+          device: badDev?.name || pdef?.short || lp.id,
+          msg:
+            extStatus === "offline"
+              ? `整站通讯离线（离线逆变器 ${extOff}/${extDevices.length || 1} 台）`
+              : badDev
+              ? `逆变器 ${badDev.name} 状态异常（${badDev.runStatus}），共 ${extWarn} 台告警 / ${extOff} 台离线`
+              : `监控平台报告 ${extAlarmCount || 1} 项运行告警，请核查逆变器与并网状态`,
+          level: extStatus === "offline" ? "offline" : "warning",
+          state: "待处理",
+        });
+      }
+
       stationRows.push({
         id,
         short: ls.name,
@@ -495,8 +546,8 @@ export function mergeRawSnapshotWithLedger(
   }
 
   const statusWeight: Record<StationStatus, number> = {
-    offline: 0,
-    warning: 1,
+    warning: 0,
+    offline: 1,
     standby: 2,
     normal: 3,
     unmonitored: 4,
@@ -549,7 +600,9 @@ export function mergeRawSnapshotWithLedger(
     };
   }
 
-  return {
+  const alarmHistory = mergeAndSaveAlarmHistory(historyAlarms, rawLive?.alarmHistory);
+
+  const builtSnapshot: WorkbenchSnapshot = {
     meta: {
       date: new Date().toISOString().slice(0, 10),
       lastRefreshAt: rawLive?.meta?.lastRefreshAt || rawLive?.meta?.generatedAt || null,
@@ -561,9 +614,16 @@ export function mergeRawSnapshotWithLedger(
     docsMeta: ledger?.docsMeta?.length ? ledger.docsMeta : DEFAULT_DOCS_META,
     stations: stationRows,
     historyAlarms,
+    alarmHistory,
     weMetering,
     payments: ledger?.payments || [],
   };
+
+  if (rawLive) {
+    recordTelemetrySnapshot(builtSnapshot, rawLive?.telemetryHistory);
+  }
+
+  return builtSnapshot;
 }
 
 export async function ensureWindowsEmbeddedCollector(): Promise<{ ok: boolean; url: string; message: string }> {

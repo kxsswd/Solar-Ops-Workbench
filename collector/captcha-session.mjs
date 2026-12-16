@@ -190,56 +190,170 @@ async function collectGreenpower(page) {
     };
 
     try {
+      const capturedJsonDevices = [];
+      const onResp = async (response) => {
+        try {
+          const url = response.url();
+          if (!/device|inverter|nbq|data|list|query|monitor/i.test(url)) return;
+          const ct = response.headers()['content-type'] || '';
+          if (!ct.includes('json') && !ct.includes('text')) return;
+          const txt = await response.text();
+          if (!txt || txt.length < 10 || txt[0] !== '{' && txt[0] !== '[') return;
+          const json = JSON.parse(txt);
+          const arr = Array.isArray(json)
+            ? json
+            : Array.isArray(json?.rows)
+            ? json.rows
+            : Array.isArray(json?.data)
+            ? json.data
+            : Array.isArray(json?.obj)
+            ? json.obj
+            : Array.isArray(json?.data?.list)
+            ? json.data.list
+            : Array.isArray(json?.data?.records)
+            ? json.data.records
+            : [];
+          for (const item of arr) {
+            if (!item || typeof item !== 'object') continue;
+            const dName = item.deviceName || item.devName || item.name || item.inverterName || item.equipName || '';
+            if (!dName || !/逆变器|NBQ|INV|#|号/i.test(String(dName))) continue;
+            const pRaw = item.activePower ?? item.power ?? item.pac ?? item.pAc ?? item.currentPower ?? item.outPower ?? item.P ?? 0;
+            const pVal = Number(String(pRaw).replace(/[^\d.-]/g, ''));
+            const dayRaw = item.dayElectric ?? item.todayKwh ?? item.eToday ?? item.dayPower ?? item.dailyEnergy ?? null;
+            const dayVal = dayRaw != null ? Number(String(dayRaw).replace(/[^\d.-]/g, '')) : null;
+            const totRaw = item.totalElectric ?? item.totalKwh ?? item.eTotal ?? item.totalEnergy ?? null;
+            const totVal = totRaw != null ? Number(String(totRaw).replace(/[^\d.-]/g, '')) : null;
+            const stRaw = String(item.statusName || item.stateName || item.runStatus || item.status || '');
+            const validP = Number.isFinite(pVal) ? (pVal > 5000 ? Number((pVal / 1000).toFixed(2)) : pVal) : 0;
+            const isOff = /离线|断连|通讯中断|offline|0$|4$/i.test(stRaw) && validP <= 0;
+            const isWarn = /告警|故障|报警|异常|fault|warn/i.test(stRaw);
+            const dStatus = isOff ? 'offline' : isWarn ? 'warning' : validP > 0 ? 'normal' : 'standby';
+            capturedJsonDevices.push({
+              name: String(dName).trim(),
+              sn: String(item.sn || item.deviceSn || item.serialNo || item.deviceCode || '').trim(),
+              model: String(item.model || item.deviceModel || item.typeName || '—').trim(),
+              status: dStatus,
+              runStatus:
+                dStatus === 'offline'
+                  ? '离线/通讯中断'
+                  : dStatus === 'warning'
+                  ? stRaw || '运行告警'
+                  : dStatus === 'standby'
+                  ? '待机（在线无发电出力）'
+                  : '并网正常运行',
+              pAc: validP,
+              todayKwh: Number.isFinite(dayVal) ? dayVal : null,
+              totalKwh: Number.isFinite(totVal) ? totVal : null,
+              temp: Number.isFinite(Number(item.temp ?? item.temperature)) ? Number(item.temp ?? item.temperature) : null,
+              updatedAt: item.updateTime || item.lastTime || nowIso(),
+            });
+          }
+        } catch {}
+      };
+      page.on('response', onResp);
+
       await page.goto(`https://91greenpower.com/device_data2?type=1&factoryId=${factoryId}`, {
         waitUntil: 'domcontentloaded',
         timeout: 30000,
       });
-      await page.waitForTimeout(4000);
-      const rows = await page.evaluate(() => {
-        const tables = [...document.querySelectorAll('table')];
-        for (const t of tables) {
-          if (t.innerText.includes('设备名') && (t.innerText.includes('Ia') || t.innerText.includes('功率'))) {
-            return [...t.querySelectorAll('tbody tr')]
-              .filter((r) => r.offsetParent !== null)
-              .map((r) => [...r.querySelectorAll('td')].map((c) => c.innerText.trim()));
-          }
-        }
-        return [];
-      });
-      const devices = rows
-        .filter((r) => r.length >= 6 && /逆变器|NBQ|INV/i.test(r[1] || r[0] || ''))
-        .map((r) => {
-          const p = Number(String(r[5] || '').replace(/[^\d.-]/g, ''));
-          const statusCell = String(r[2] || r[3] || '');
-          const isOff = /离线|断连|通讯中断/.test(statusCell);
-          const isWarn = /告警|故障|报警|异常/.test(statusCell);
-          const validP = Number.isFinite(p) ? p : 0;
-          const dStatus = isOff ? 'offline' : isWarn ? 'warning' : validP > 0 ? 'normal' : 'standby';
-          const runStatus =
+      await page.waitForTimeout(4500);
+
+      // 扫描主页面及所有 iframe 中的逆变器表格（按表头动态定位功率/日发电/状态列）
+      const domDevices = [];
+      for (const frame of page.frames()) {
+        try {
+          const parsed = await frame.evaluate(() => {
+            const out = [];
+            const tables = [...document.querySelectorAll('table')];
+            for (const t of tables) {
+              const txt = t.innerText || '';
+              if (!/设备|逆变器|NBQ|INV|功率|发电/i.test(txt)) continue;
+              const headers = [...t.querySelectorAll('thead th, thead td, tr:first-child th')].map((el) =>
+                (el.innerText || '').replace(/\s+/g, '').trim()
+              );
+              const findCol = (re) => headers.findIndex((h) => re.test(h));
+              const colName = findCol(/设备名|名称|逆变器/);
+              const colStatus = findCol(/状态|通讯|运行/);
+              const colPower = findCol(/有功功率|实时功率|当前功率|功率|Pac/i);
+              const colToday = findCol(/日发电|今日发电|当日发电/);
+              const colTotal = findCol(/累计发电|总发电/);
+              const colSn = findCol(/编号|SN|序列号/i);
+              const colModel = findCol(/型号|规格/);
+              const colTemp = findCol(/温度/);
+
+              const trs = [...t.querySelectorAll('tbody tr')].filter((r) => r.offsetParent !== null);
+              for (const r of trs) {
+                const cells = [...r.querySelectorAll('td')].map((c) => (c.innerText || '').replace(/\s+/g, ' ').trim());
+                if (cells.length < 3) continue;
+                const name = (colName >= 0 ? cells[colName] : cells[1] || cells[0] || '').trim();
+                if (!name || /^(设备|序号|合计|总计)$/.test(name)) continue;
+                if (!/逆变器|NBQ|INV|#|号/i.test(name) && !/逆变器|NBQ|INV/i.test(cells.join(' '))) continue;
+                const statusCell = colStatus >= 0 ? cells[colStatus] || '' : cells[2] || cells[3] || '';
+                const powerCell = colPower >= 0 ? cells[colPower] || '' : cells[5] || cells.find((c) => /kW/i.test(c)) || '';
+                const todayCell = colToday >= 0 ? cells[colToday] || '' : '';
+                const totalCell = colTotal >= 0 ? cells[colTotal] || '' : '';
+                const snCell = colSn >= 0 ? cells[colSn] || '' : '';
+                const modelCell = colModel >= 0 ? cells[colModel] || '' : '';
+                const tempCell = colTemp >= 0 ? cells[colTemp] || '' : '';
+                out.push({ name, statusCell, powerCell, todayCell, totalCell, snCell, modelCell, tempCell });
+              }
+            }
+            return out;
+          });
+          domDevices.push(...parsed);
+        } catch {}
+      }
+      page.off('response', onResp);
+
+      const normalizeRow = (r) => {
+        const p = Number(String(r.powerCell || '').replace(/[^\d.-]/g, ''));
+        const validP = Number.isFinite(p) ? (/^\s*[\d.]+\s*W\b/i.test(r.powerCell) ? Number((p / 1000).toFixed(2)) : p) : 0;
+        const tDay = Number(String(r.todayCell || '').replace(/[^\d.-]/g, ''));
+        const tTot = Number(String(r.totalCell || '').replace(/[^\d.-]/g, ''));
+        const temp = Number(String(r.tempCell || '').replace(/[^\d.-]/g, ''));
+        const isOff = /离线|断连|通讯中断|掉线/.test(r.statusCell);
+        const isWarn = /告警|故障|报警|异常/.test(r.statusCell);
+        const dStatus = isOff ? 'offline' : isWarn ? 'warning' : validP > 0 ? 'normal' : 'standby';
+        return {
+          name: r.name,
+          sn: r.snCell || '',
+          model: r.modelCell || '—',
+          status: dStatus,
+          runStatus:
             dStatus === 'offline'
               ? '离线/通讯中断'
               : dStatus === 'warning'
-              ? statusCell || '运行告警'
+              ? r.statusCell || '运行告警'
               : dStatus === 'standby'
-              ? '待机（无发电出力）'
-              : '并网运行';
-          return {
-            name: r[1] || r[0],
-            sn: '',
-            model: '—',
-            status: dStatus,
-            runStatus,
-            pAc: validP,
-            todayKwh: null,
-            totalKwh: null,
-            temp: null,
-            updatedAt: nowIso(),
-          };
-        });
+              ? '待机（在线无发电出力）'
+              : '并网正常运行',
+          pAc: validP,
+          todayKwh: Number.isFinite(tDay) && r.todayCell ? tDay : null,
+          totalKwh: Number.isFinite(tTot) && r.totalCell ? tTot : null,
+          temp: Number.isFinite(temp) && r.tempCell ? temp : null,
+          updatedAt: nowIso(),
+        };
+      };
+
+      const deduped = new Map();
+      for (const d of [...domDevices.map(normalizeRow), ...capturedJsonDevices]) {
+        if (!d.name) continue;
+        const prev = deduped.get(d.name);
+        if (!prev || (d.pAc > 0 && prev.pAc === 0) || (d.todayKwh != null && prev.todayKwh == null)) {
+          deduped.set(d.name, d);
+        }
+      }
+      const devices = Array.from(deduped.values());
       if (devices.length) {
         station.devices = devices;
+        // 若电站汇总功率为 0 但逐台逆变器有实测功率，自动同步汇总
+        const devPowerSum = Number(devices.reduce((acc, d) => acc + (Number(d.pAc) || 0), 0).toFixed(2));
+        if (station.powerKw <= 0 && devPowerSum > 0) {
+          station.powerKw = devPowerSum;
+          if (station.status === 'standby') station.status = 'normal';
+        }
         station.deviceUpdatedAt = nowIso();
-        station.deviceNote = '来自运行概况 > 实时数据';
+        station.deviceNote = '来自华鹰运行概况 > 实时设备数据';
         delete station.deviceError;
       }
     } catch {}
@@ -298,6 +412,67 @@ async function collectGreenpower(page) {
 }
 
 async function collectZhihui(page) {
+  const capturedDevices = [];
+  const onResp = async (response) => {
+    try {
+      const url = response.url();
+      if (!/device|inverter|nbq|equip|station|monitor|real|list/i.test(url)) return;
+      const txt = await response.text();
+      if (!txt || (txt[0] !== '{' && txt[0] !== '[')) return;
+      const json = JSON.parse(txt);
+      const candidates = [
+        json,
+        json?.data,
+        json?.data?.list,
+        json?.data?.records,
+        json?.data?.rows,
+        json?.rows,
+        json?.list,
+        json?.result,
+        json?.result?.records,
+      ].filter(Array.isArray);
+      for (const arr of candidates) {
+        for (const item of arr) {
+          if (!item || typeof item !== 'object') continue;
+          const dName = item.deviceName || item.devName || item.inverterName || item.equipName || item.name || '';
+          const dType = String(item.deviceType || item.typeName || item.category || '');
+          if (!dName || (!/逆变器|NBQ|INV|#|号/i.test(String(dName)) && !/逆变器|inverter/i.test(dType))) continue;
+          const pRaw = item.activePower ?? item.power ?? item.currentPower ?? item.pac ?? item.pAc ?? item.outPower ?? 0;
+          const pVal = Number(String(pRaw).replace(/[^\d.-]/g, ''));
+          const dayRaw = item.dayPower ?? item.todayKwh ?? item.dayEnergy ?? item.dailyEnergy ?? item.eToday ?? null;
+          const dayVal = dayRaw != null ? Number(String(dayRaw).replace(/[^\d.-]/g, '')) : null;
+          const totRaw = item.totalPower ?? item.totalKwh ?? item.totalEnergy ?? item.eTotal ?? null;
+          const totVal = totRaw != null ? Number(String(totRaw).replace(/[^\d.-]/g, '')) : null;
+          const stText = String(item.statusName || item.stateName || item.runStatus || item.deviceStatus || item.status || '');
+          const validP = Number.isFinite(pVal) ? (pVal > 3000 ? Number((pVal / 1000).toFixed(2)) : pVal) : 0;
+          const isOff = /离线|断连|通讯中断|offline/i.test(stText);
+          const isWarn = /故障|告警|报警|异常|fault|warn/i.test(stText);
+          const dStatus = isOff ? 'offline' : isWarn ? 'warning' : validP > 0 ? 'normal' : 'standby';
+          capturedDevices.push({
+            name: String(dName).trim(),
+            sn: String(item.sn || item.deviceSn || item.deviceCode || item.serialNo || '').trim(),
+            model: String(item.model || item.deviceModel || item.spec || '—').trim(),
+            status: dStatus,
+            runStatus:
+              dStatus === 'offline'
+                ? '离线/通讯中断'
+                : dStatus === 'warning'
+                ? stText || '运行告警'
+                : dStatus === 'standby'
+                ? '待机（在线无发电出力）'
+                : '并网正常运行',
+            pAc: validP,
+            todayKwh: Number.isFinite(dayVal) ? dayVal : null,
+            totalKwh: Number.isFinite(totVal) ? totVal : null,
+            temp: Number.isFinite(Number(item.temp ?? item.temperature)) ? Number(item.temp ?? item.temperature) : null,
+            updatedAt: item.updateTime || item.collectTime || nowIso(),
+          });
+        }
+      }
+    } catch {}
+  };
+  page.on('response', onResp);
+
   await page.waitForTimeout(3500);
   const text = await page.locator('body').innerText();
   const prevStation = old?.stations?.[0] || {
@@ -310,49 +485,106 @@ async function collectZhihui(page) {
   const hasWarn = alarmNum > 0 || /运行状态[\s\S]{0,80}?异常/.test(text);
   const hasOff = /整站离线|通讯离线/.test(text);
   const validPower = Number.isFinite(power) ? power : prevStation.powerKw ?? 0;
-  const status = hasOff ? 'offline' : hasWarn ? 'warning' : validPower > 0 ? 'normal' : 'standby';
+  let status = hasOff ? 'offline' : hasWarn ? 'warning' : validPower > 0 ? 'normal' : 'standby';
 
-  // 尝试抓取页面中的逆变器表格行（如页面已渲染）
-  let devices = prevStation.devices || [];
-  try {
-    const rows = await page.evaluate(() => {
-      const trs = [...document.querySelectorAll('table tbody tr')].filter((r) => r.offsetParent !== null);
-      return trs.map((r) => [...r.querySelectorAll('td')].map((c) => (c.innerText || '').trim()));
-    });
-    const invRows = rows.filter((r) => r.length >= 4 && /逆变器|NBQ|INV|#\d+/i.test(r.join(' ')));
-    if (invRows.length) {
-      devices = invRows.map((r, idx) => {
-        const joined = r.join(' ');
-        const pVal = Number((joined.match(/([\d.]+)\s*kW/i) || [])[1]);
-        const dOff = /离线|断连/.test(joined);
-        const dWarn = /异常|告警|故障/.test(joined);
+  // 主动尝试点击进入设备/逆变器子页面以触发逆变器列表加载
+  const navCandidates = ['逆变器', '设备监控', '设备管理', '设备列表', '实时监控', '设备运行', '马鞍一纺'];
+  for (const label of navCandidates) {
+    try {
+      const loc = page.getByText(label, { exact: false }).filter({ visible: true }).first();
+      if ((await loc.count()) > 0) {
+        await loc.click({ timeout: 2500 }).catch(() => {});
+        await page.waitForTimeout(2200);
+        if (capturedDevices.length > 0) break;
+      }
+    } catch {}
+  }
+
+  // 扫描所有 frame 中的逆变器表格行
+  const domDevices = [];
+  for (const frame of page.frames()) {
+    try {
+      const rows = await frame.evaluate(() => {
+        const out = [];
+        for (const t of [...document.querySelectorAll('table')]) {
+          const headers = [...t.querySelectorAll('thead th, thead td')].map((el) => (el.innerText || '').replace(/\s+/g, '').trim());
+          const colP = headers.findIndex((h) => /功率|Pac/i.test(h));
+          const colDay = headers.findIndex((h) => /日发电|今日发电|当日发电/.test(h));
+          const colTot = headers.findIndex((h) => /总发电|累计发电/.test(h));
+          const colSt = headers.findIndex((h) => /状态|运行/.test(h));
+          const colSn = headers.findIndex((h) => /SN|编号|序列号/i.test(h));
+          const trs = [...t.querySelectorAll('tbody tr')].filter((r) => r.offsetParent !== null);
+          for (const r of trs) {
+            const cells = [...r.querySelectorAll('td')].map((c) => (c.innerText || '').replace(/\s+/g, ' ').trim());
+            if (cells.length < 3) continue;
+            const joined = cells.join(' ');
+            if (!/逆变器|NBQ|INV|#\d+|\d+号/i.test(joined)) continue;
+            const name = cells.find((c) => /逆变器|NBQ|INV|#\d+|\d+号/i.test(c)) || cells[0];
+            out.push({
+              name,
+              powerCell: colP >= 0 ? cells[colP] || '' : (joined.match(/([\d.]+)\s*kW/i) || [])[1] || '',
+              dayCell: colDay >= 0 ? cells[colDay] || '' : '',
+              totCell: colTot >= 0 ? cells[colTot] || '' : '',
+              statusCell: colSt >= 0 ? cells[colSt] || '' : joined,
+              snCell: colSn >= 0 ? cells[colSn] || '' : '',
+            });
+          }
+        }
+        return out;
+      });
+      for (const r of rows) {
+        const pVal = Number(String(r.powerCell || '').replace(/[^\d.-]/g, ''));
         const validP = Number.isFinite(pVal) ? pVal : 0;
+        const dVal = Number(String(r.dayCell || '').replace(/[^\d.-]/g, ''));
+        const tVal = Number(String(r.totCell || '').replace(/[^\d.-]/g, ''));
+        const dOff = /离线|断连|通讯中断/.test(r.statusCell);
+        const dWarn = /异常|告警|故障/.test(r.statusCell);
         const dStatus = dOff ? 'offline' : dWarn ? 'warning' : validP > 0 ? 'normal' : 'standby';
-        return {
-          name: r[0] || `逆变器-${idx + 1}`,
-          sn: '',
+        domDevices.push({
+          name: r.name,
+          sn: r.snCell || '',
           model: '—',
           status: dStatus,
           runStatus:
-            dStatus === 'offline' ? '离线' : dStatus === 'warning' ? '运行告警' : dStatus === 'standby' ? '待机' : '并网运行',
+            dStatus === 'offline'
+              ? '离线/通讯中断'
+              : dStatus === 'warning'
+              ? '运行告警'
+              : dStatus === 'standby'
+              ? '待机（在线无发电出力）'
+              : '并网正常运行',
           pAc: validP,
-          todayKwh: null,
-          totalKwh: null,
+          todayKwh: Number.isFinite(dVal) && r.dayCell ? dVal : null,
+          totalKwh: Number.isFinite(tVal) && r.totCell ? tVal : null,
           temp: null,
           updatedAt: nowIso(),
-        };
-      });
-    }
-  } catch {}
+        });
+      }
+    } catch {}
+  }
+
+  page.off('response', onResp);
+
+  const mergedMap = new Map();
+  for (const d of [...capturedDevices, ...domDevices]) {
+    if (!d.name) continue;
+    if (!mergedMap.has(d.name)) mergedMap.set(d.name, d);
+  }
+  const devices = mergedMap.size > 0 ? Array.from(mergedMap.values()) : prevStation.devices || [];
 
   const alarms = [];
-  if (hasWarn || hasOff) {
+  if (hasWarn || hasOff || devices.some((d) => d.status === 'warning' || d.status === 'offline')) {
+    const badDevs = devices.filter((d) => d.status === 'warning' || d.status === 'offline');
     alarms.push({
       platform: '智慧光伏',
       station: prevStation.name,
-      device: '智慧光伏监控终端',
+      device: badDevs.length ? badDevs.slice(0, 3).map((d) => d.name).join('、') : '智慧光伏监控终端',
       level: hasOff ? 'offline' : 'warning',
-      title: hasOff ? '电站通讯离线' : `平台检测到 ${alarmNum > 0 ? `${alarmNum} 项` : ''}运行异常`,
+      title: hasOff
+        ? '电站通讯离线'
+        : badDevs.length
+        ? `${badDevs.length} 台逆变器存在运行异常（${badDevs[0].runStatus}）`
+        : `平台检测到 ${alarmNum > 0 ? `${alarmNum} 项` : ''}运行异常`,
       detail: '来自智慧光伏运营平台实时巡检页面',
       time: nowIso(),
       status: '待处理',
@@ -385,7 +617,7 @@ async function collectZhihui(page) {
     alarmCount: updated.alarmCount,
     alarms,
     stations: [updated],
-    note: '已通过图形验证码登录，数据为本次实采结果',
+    note: `已通过图形验证码登录，采集到 ${devices.length} 台逆变器`,
   };
 }
 
