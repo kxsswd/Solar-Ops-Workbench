@@ -290,16 +290,29 @@ export const PowerAnalysisModal: React.FC<{
     // 如果今日暂无点但总样本有数据，自动回退展示全部采样点
     const source = filtered.length ? filtered : telemetry.samples || [];
 
+    if (!source.length && monitored.length > 0) {
+      const now = new Date();
+      const pad = (n: number) => String(n).padStart(2, "0");
+      const hm = `${pad(now.getHours())}:${pad(now.getMinutes())}`;
+      const full = `${todayDate} ${hm}`;
+      let liveVal = monitored.reduce((acc, s) => acc + (Number(s.powerKw) || 0), 0);
+      if (scope === "station" && activeStation) liveVal = Number(activeStation.powerKw) || 0;
+      else if (scope === "inverter" && activeInverter) liveVal = Number(activeInverter.powerKw) || 0;
+      return [{ label: hm, fullLabel: `${full}（当前实采）`, value: Number(liveVal.toFixed(2)) }];
+    }
+
     return source.map((pt) => {
       let val = pt.totalKw;
       if (scope === "station" && activeStation) {
+        const platName = activeStation.platforms?.[0]?.platName || "";
         val =
           pt.stations?.[activeStation.id] ??
           pt.stations?.[activeStation.short] ??
           pt.stations?.[activeStation.full] ??
+          (platName ? pt.stations?.[platName] : undefined) ??
           0;
       } else if (scope === "inverter" && activeInverter) {
-        val = pt.inverters?.[activeInverter.id] ?? 0;
+        val = pt.inverters?.[activeInverter.id] ?? Number(activeInverter.powerKw) ?? 0;
       }
       return {
         label: range === "today" ? pt.t.slice(11, 16) : pt.t.slice(5, 16),
@@ -307,7 +320,7 @@ export const PowerAnalysisModal: React.FC<{
         value: Number(val) || 0,
       };
     });
-  }, [telemetry.samples, range, todayDate, scope, activeStation, activeInverter]);
+  }, [telemetry.samples, range, todayDate, scope, activeStation, activeInverter, monitored]);
 
   if (!open) return null;
 
@@ -434,11 +447,36 @@ export const EnergyAnalysisModal: React.FC<{
   const [granularity, setGranularity] = useState<"daily" | "monthly" | "yearly">("daily");
   const [stationFilter, setStationFilter] = useState<string>("ALL");
   const [showBackfill, setShowBackfill] = useState(false);
-  const [manualMonth, setManualMonth] = useState(() => new Date().toISOString().slice(0, 7));
+  const [manualMonth, setManualMonth] = useState(() => {
+    const d = new Date();
+    return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, "0")}`;
+  });
   const [manualKwh, setManualKwh] = useState("");
 
   const bars = useMemo<ChartPoint[]>(() => {
-    const daily = telemetry.dailyEnergy || {};
+    const now = new Date();
+    const pad = (n: number) => String(n).padStart(2, "0");
+    const localToday = `${now.getFullYear()}-${pad(now.getMonth() + 1)}-${pad(now.getDate())}`;
+
+    // 合并历史日发电量与当前实时快照当日发电量（确保首次采集或单日数据也能立刻渲染真实柱状图）
+    const daily: Record<string, { totalKwh: number; stations: Record<string, number> }> = {
+      ...(telemetry.dailyEnergy || {}),
+    };
+    if (monitored.length > 0) {
+      const prevToday = daily[localToday] || { totalKwh: 0, stations: {} };
+      const mergedStations = { ...(prevToday.stations || {}) };
+      let liveSum = 0;
+      for (const s of monitored) {
+        const val = Number(s.todayKwh) || 0;
+        liveSum += val;
+        mergedStations[s.id] = Math.max(Number(mergedStations[s.id]) || 0, val);
+      }
+      daily[localToday] = {
+        totalKwh: Math.max(Number(prevToday.totalKwh) || 0, Number(liveSum.toFixed(2))),
+        stations: mergedStations,
+      };
+    }
+
     const manual = telemetry.manualMonthlyEnergy || {};
 
     const getDayVal = (dayKey: string) => {
@@ -446,7 +484,16 @@ export const EnergyAnalysisModal: React.FC<{
       if (!rec) return 0;
       if (stationFilter === "ALL") return Number(rec.totalKwh) || 0;
       const st = monitored.find((s) => s.id === stationFilter);
-      return Number(rec.stations?.[stationFilter] ?? (st ? rec.stations?.[st.short] : 0) ?? 0) || 0;
+      const platName = st?.platforms?.[0]?.platName || "";
+      return (
+        Number(
+          rec.stations?.[stationFilter] ??
+            (st ? rec.stations?.[st.short] : undefined) ??
+            (st ? rec.stations?.[st.full] : undefined) ??
+            (platName ? rec.stations?.[platName] : undefined) ??
+            0
+        ) || 0
+      );
     };
 
     if (granularity === "daily") {

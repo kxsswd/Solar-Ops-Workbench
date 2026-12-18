@@ -6,7 +6,14 @@ import { spawn } from "node:child_process";
 import { fileURLToPath } from "node:url";
 import { saveLocalCredentials } from "./secure-credentials.mjs";
 import { BROWSER_PATH } from "./browser-path.mjs";
-import { appendAlarms, readAlarmHistory, recordTelemetry, readTelemetryHistory } from "./ops-store.mjs";
+import {
+  appendAlarms,
+  readAlarmHistory,
+  recordTelemetry,
+  readTelemetryHistory,
+  appendWeMeteringHistory,
+  readWeMeteringHistory,
+} from "./ops-store.mjs";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const WORK_DIR = process.env.SOLAR_DATA_DIR || __dirname;
@@ -18,7 +25,7 @@ const CAPTCHA_ANSWER_FILE = path.join(DATA_DIR, "captcha-answer.json");
 const CAPTCHA_RESULT_FILE = path.join(DATA_DIR, "captcha-result.json");
 const PORT = Number(process.env.PORT || 18787);
 const API_TOKEN = process.env.SOLAR_API_TOKEN || "";
-const BRIDGE_VERSION = "1.0.9";
+const BRIDGE_VERSION = "1.1.0";
 
 fs.mkdirSync(DATA_DIR, { recursive: true });
 
@@ -28,6 +35,7 @@ let lastStartedAt = null;
 let lastFinishedAt = null;
 let recentLogs = [];
 let captchaProc = null;
+let lastMidnightWeDate = "";
 
 function pushLog(line) {
   const clean = String(line || "").trim();
@@ -97,16 +105,20 @@ function mergeCaptchaResultIntoSnapshot(platform) {
     if (!snap.meta) snap.meta = {};
     if (!Array.isArray(snap.platforms)) snap.platforms = [];
 
+    const fetchedAt = resObj.fetchedAt || new Date().toISOString();
     if (platform === "we-goodwe") {
       snap.wePlatform = resObj.data;
+      try {
+        appendWeMeteringHistory(resObj.data, fetchedAt);
+      } catch {}
     } else {
       const idx = snap.platforms.findIndex((p) => p.id === platform);
       const merged = { id: platform, ...resObj.data, fetchStatus: "live" };
       if (idx >= 0) snap.platforms[idx] = { ...snap.platforms[idx], ...merged };
       else snap.platforms.push(merged);
     }
-    snap.meta.lastRefreshAt = resObj.fetchedAt || new Date().toISOString();
-    snap.meta.generatedAt = snap.meta.lastRefreshAt;
+    snap.meta.lastRefreshAt = fetchedAt;
+    snap.meta.generatedAt = fetchedAt;
     fs.writeFileSync(SNAPSHOT_FILE, JSON.stringify(snap, null, 2), "utf8");
     try {
       appendAlarms(snap, snap.meta.lastRefreshAt);
@@ -115,6 +127,45 @@ function mergeCaptchaResultIntoSnapshot(platform) {
   } catch (e) {
     pushLog(`[captcha-merge] ${e.message}`);
   }
+}
+
+function triggerRefreshProcess(platforms = null) {
+  if (refreshing) return false;
+  refreshing = true;
+  lastStartedAt = new Date().toISOString();
+  lastError = null;
+  recentLogs = [];
+
+  const childEnv = {
+    ...process.env,
+    SOLAR_DATA_DIR: WORK_DIR,
+  };
+  if (Array.isArray(platforms) && platforms.length) {
+    childEnv.REFRESH_ONLY = platforms.join(",");
+  }
+
+  const child = spawn(process.execPath, [path.join(__dirname, "refresh.mjs")], {
+    cwd: __dirname,
+    env: childEnv,
+    stdio: ["ignore", "pipe", "pipe"],
+    windowsHide: true,
+  });
+
+  let stderr = "";
+  child.stdout.on("data", (d) => {
+    for (const line of d.toString().split(/\r?\n/)) pushLog(line);
+  });
+  child.stderr.on("data", (d) => {
+    const text = d.toString();
+    stderr += text.slice(-1500);
+    for (const line of text.split(/\r?\n/)) pushLog(`[ERR] ${line}`);
+  });
+  child.on("close", (code) => {
+    refreshing = false;
+    lastFinishedAt = new Date().toISOString();
+    if (code !== 0) lastError = stderr || `exit code ${code}`;
+  });
+  return true;
 }
 
 const server = http.createServer(async (req, res) => {
@@ -168,8 +219,16 @@ const server = http.createServer(async (req, res) => {
     try {
       raw.alarmHistory = readAlarmHistory({ days: 90, limit: 1200 }).records;
       raw.telemetryHistory = readTelemetryHistory();
+      raw.weMeteringHistory = readWeMeteringHistory({ days: 180, limit: 1000 }).records;
     } catch {}
     return sendJson(res, 200, raw);
+  }
+
+  if (url.pathname === "/api/we-history" && req.method === "GET") {
+    const date = (url.searchParams.get("date") || "").trim();
+    const days = Number(url.searchParams.get("days") || 180) || 180;
+    const limit = Number(url.searchParams.get("limit") || 1000) || 1000;
+    return sendJson(res, 200, { ok: true, ...readWeMeteringHistory({ date, days, limit }) });
   }
 
   if (url.pathname === "/api/credentials/sync" && req.method === "POST") {
@@ -194,41 +253,8 @@ const server = http.createServer(async (req, res) => {
       body = await readBody(req);
     } catch {}
 
-    refreshing = true;
-    lastStartedAt = new Date().toISOString();
-    lastError = null;
-    recentLogs = [];
-
-    const childEnv = {
-      ...process.env,
-      SOLAR_DATA_DIR: WORK_DIR,
-    };
-    if (Array.isArray(body?.platforms) && body.platforms.length) {
-      childEnv.REFRESH_ONLY = body.platforms.join(",");
-    }
-
-    const child = spawn(process.execPath, [path.join(__dirname, "refresh.mjs")], {
-      cwd: __dirname,
-      env: childEnv,
-      stdio: ["ignore", "pipe", "pipe"],
-      windowsHide: true,
-    });
-
-    let stderr = "";
-    child.stdout.on("data", (d) => {
-      for (const line of d.toString().split(/\r?\n/)) pushLog(line);
-    });
-    child.stderr.on("data", (d) => {
-      const text = d.toString();
-      stderr += text.slice(-1500);
-      for (const line of text.split(/\r?\n/)) pushLog(`[ERR] ${line}`);
-    });
-    child.on("close", (code) => {
-      refreshing = false;
-      lastFinishedAt = new Date().toISOString();
-      if (code !== 0) lastError = stderr || `exit code ${code}`;
-    });
-
+    const platforms = Array.isArray(body?.platforms) && body.platforms.length ? body.platforms : null;
+    triggerRefreshProcess(platforms);
     return sendJson(res, 202, { ok: true, refreshing: true, startedAt: lastStartedAt });
   }
 
@@ -325,6 +351,22 @@ const server = http.createServer(async (req, res) => {
   return sendJson(res, 404, { ok: false, error: "Not Found" });
 });
 
+// 每日 00:00~00:05 自动尝试触发一次静默采集（用于留存当日 0 点 WE 计量底码，当本机或云端在线且会话有效时自动生效）
+setInterval(() => {
+  try {
+    const now = new Date();
+    if (now.getHours() === 0 && now.getMinutes() <= 5) {
+      const pad = (n) => String(n).padStart(2, "0");
+      const todayStr = `${now.getFullYear()}-${pad(now.getMonth() + 1)}-${pad(now.getDate())}`;
+      if (lastMidnightWeDate !== todayStr && !refreshing) {
+        lastMidnightWeDate = todayStr;
+        pushLog(`[midnight-we] 触发 ${todayStr} 00:00 计量底码定时采集`);
+        triggerRefreshProcess(["we-goodwe"]);
+      }
+    }
+  } catch {}
+}, 60_000);
+
 server.listen(PORT, "0.0.0.0", () => {
-  console.log(`[solar-bridge] 本地内置采集引擎已启动: http://127.0.0.1:${PORT}`);
+  console.log(`[solar-bridge] 本地内置采集引擎 v${BRIDGE_VERSION} 已启动: http://127.0.0.1:${PORT}`);
 });

@@ -215,6 +215,16 @@ export interface WeMeteringStation {
   missingCount: number;
 }
 
+export interface WeMeteringHistoryEntry {
+  id: string;
+  capturedAt: string;
+  localDate: string; // YYYY-MM-DD
+  localTime: string; // HH:mm:ss
+  localDateTime: string; // YYYY-MM-DD HH:mm:ss
+  ts: number;
+  stations: Record<string, WeMeteringStation>;
+}
+
 export type PaymentCycleType = "monthly" | "quarterly" | "semiannual" | "annual" | "once";
 
 export interface PaymentItem {
@@ -257,7 +267,9 @@ export interface WorkbenchSnapshot {
   stations: StationRow[];
   historyAlarms: AlarmItem[];
   alarmHistory?: HistoricalAlarmRecord[];
+  telemetryHistory?: TelemetryHistoryStore;
   weMetering: Record<string, WeMeteringStation>;
+  weMeteringHistory?: WeMeteringHistoryEntry[];
   payments: PaymentItem[];
 }
 

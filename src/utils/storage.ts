@@ -7,6 +7,8 @@ import {
   PlatformCredential,
   PowerSamplePoint,
   TelemetryHistoryStore,
+  WeMeteringHistoryEntry,
+  WeMeteringStation,
   WorkbenchSnapshot,
 } from "../types/solar";
 
@@ -20,6 +22,7 @@ const KEYS = {
   localDocs: "solar_ops_windows_local_docs_v1",
   alarmHistory: "solar_ops_alarm_history_v1",
   telemetryHistory: "solar_ops_telemetry_history_v1",
+  weMeteringHistory: "solar_ops_we_metering_history_v1",
 };
 
 export const DEFAULT_SETTINGS: AppSettings = {
@@ -47,22 +50,38 @@ function readJson<T>(key: string, fallback: T): T {
   }
 }
 
-function writeJson(key: string, value: unknown): void {
+function writeJson(key: string, value: unknown): boolean {
+  const serialized = JSON.stringify(value);
   try {
-    localStorage.setItem(key, JSON.stringify(value));
+    localStorage.setItem(key, serialized);
+    return true;
   } catch (e) {
-    console.warn(`[storage] Failed saving ${key}:`, e);
+    // 遇到 5MB localStorage 配额溢出时，优先清理体积最大的冗余缓存，确保历史曲线/告警/底码与账号设置成功写入
+    try {
+      if (key !== KEYS.rawLive) localStorage.removeItem(KEYS.rawLive);
+      if (key !== KEYS.snapshot && key !== KEYS.rawLive) localStorage.removeItem(KEYS.snapshot);
+      localStorage.setItem(key, serialized);
+      return true;
+    } catch (retryErr) {
+      console.warn(`[storage] Failed saving ${key}:`, retryErr || e);
+      return false;
+    }
   }
 }
 
-function localDateTimeLabel(d = new Date()): string {
+export function localDateTimeLabel(d = new Date()): string {
   const pad = (n: number) => String(n).padStart(2, "0");
   return `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())} ${pad(d.getHours())}:${pad(d.getMinutes())}`;
 }
 
-function localDateKey(d = new Date()): string {
+export function localDateKey(d = new Date()): string {
   const pad = (n: number) => String(n).padStart(2, "0");
   return `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())}`;
+}
+
+export function localTimeFullLabel(d = new Date()): string {
+  const pad = (n: number) => String(n).padStart(2, "0");
+  return `${pad(d.getHours())}:${pad(d.getMinutes())}:${pad(d.getSeconds())}`;
 }
 
 export function loadSettings(): AppSettings {
@@ -118,7 +137,29 @@ export function loadCachedRawLive(): any | null {
 }
 
 export function saveCachedRawLive(rawLive: any): void {
-  writeJson(KEYS.rawLive, rawLive);
+  if (!rawLive || typeof rawLive !== "object") return;
+  // 剔除已独立持久化的历史大字段，避免 localStorage 超过 5MB 配额导致功率曲线/历史告警静默写入失败
+  const slim = {
+    meta: rawLive.meta,
+    wePlatform: rawLive.wePlatform,
+    platforms: Array.isArray(rawLive.platforms)
+      ? rawLive.platforms.map((p: any) => ({
+          ...p,
+          stations: Array.isArray(p.stations)
+            ? p.stations.map((s: any) => ({
+                ...s,
+                devices: Array.isArray(s.devices)
+                  ? s.devices.map((d: any) => {
+                      const { strings: _drop, ...rest } = d || {};
+                      return rest;
+                    })
+                  : [],
+              }))
+            : [],
+        }))
+      : [],
+  };
+  writeJson(KEYS.rawLive, slim);
 }
 
 export interface LocalDocsCache {
@@ -283,7 +324,16 @@ export function loadTelemetryHistory(): TelemetryHistoryStore {
 }
 
 export function saveTelemetryHistory(store: TelemetryHistoryStore): void {
-  writeJson(KEYS.telemetryHistory, store);
+  if (writeJson(KEYS.telemetryHistory, store)) return;
+  // 若采样点含大量逆变器映射仍超出配额，则裁剪 48 小时前采样点的逐台逆变器字典后重试
+  const cutoff48h = Date.now() - 48 * 3600 * 1000;
+  const compacted: TelemetryHistoryStore = {
+    ...store,
+    samples: (store.samples || []).map((pt) =>
+      pt.ts < cutoff48h ? { t: pt.t, ts: pt.ts, totalKw: pt.totalKw, stations: pt.stations } : pt
+    ),
+  };
+  writeJson(KEYS.telemetryHistory, compacted);
 }
 
 export function recordTelemetrySnapshot(
@@ -451,4 +501,118 @@ export function clearAllLocalCaches(): void {
   localStorage.removeItem(KEYS.snapshot);
   localStorage.removeItem(KEYS.rawLive);
   localStorage.removeItem(KEYS.localDocs);
+}
+
+// ============================================================================
+// WE 计量底码历史持久化（后端 JSONL 为主 + 本地缓存兜底，保留每次采集快照）
+// ============================================================================
+export function loadWeMeteringHistory(): WeMeteringHistoryEntry[] {
+  const list = readJson<WeMeteringHistoryEntry[]>(KEYS.weMeteringHistory, []);
+  return Array.isArray(list) ? list : [];
+}
+
+export function normalizeRawWeStations(rawStations: any[]): Record<string, WeMeteringStation> {
+  const out: Record<string, WeMeteringStation> = {};
+  for (const ws of rawStations || []) {
+    if (!ws?.name) continue;
+    const key = /红旗/.test(ws.name) ? "hongqi" : /鼎智/.test(ws.name) ? "dingzhi" : ws.id || ws.name;
+    out[key] = {
+      name: ws.name,
+      points: (ws.points || []).map((pt: any) => {
+        const v = pt.values || {};
+        return {
+          name: pt.name,
+          sub: pt.deviceName || pt.sub || "",
+          up: Array.isArray(pt.up)
+            ? pt.up
+            : [v.upTotal, v.upSharp, v.upPeak, v.upFlat, v.upValley].map((x) => (x == null ? "—" : x)),
+          down: Array.isArray(pt.down)
+            ? pt.down
+            : [v.downTotal, v.downSharp, v.downPeak, v.downFlat, v.downValley].map((x) => (x == null ? "—" : x)),
+        };
+      }),
+      missingCount:
+        typeof ws.missingCount === "number"
+          ? ws.missingCount
+          : (ws.points || []).reduce(
+              (acc: number, pt: any) => acc + Object.values(pt.values || {}).filter((v) => v == null).length,
+              0
+            ),
+    };
+  }
+  return out;
+}
+
+export function mergeAndSaveWeMeteringHistory(
+  currentWe: Record<string, WeMeteringStation>,
+  backendRecords?: any[],
+  capturedAtIso?: string | null
+): WeMeteringHistoryEntry[] {
+  const prev = loadWeMeteringHistory();
+  const byKey = new Map<string, WeMeteringHistoryEntry>();
+
+  const putEntry = (entry: WeMeteringHistoryEntry) => {
+    if (!entry?.localDateTime || !entry.stations || !Object.keys(entry.stations).length) return;
+    const dedupKey = entry.localDateTime.slice(0, 16); // 按分钟去重，保留精确秒级记录
+    const existing = byKey.get(dedupKey);
+    if (!existing || (entry.ts || 0) >= (existing.ts || 0)) {
+      byKey.set(dedupKey, entry);
+    }
+  };
+
+  for (const item of prev) putEntry(item);
+
+  if (Array.isArray(backendRecords)) {
+    for (const raw of backendRecords) {
+      if (!raw) continue;
+      const stations = Array.isArray(raw.stations)
+        ? normalizeRawWeStations(raw.stations)
+        : raw.stations && typeof raw.stations === "object"
+        ? (raw.stations as Record<string, WeMeteringStation>)
+        : {};
+      if (!Object.keys(stations).length) continue;
+      const d = new Date(raw.capturedAt || raw.ts || Date.now());
+      const valid = Number.isNaN(d.getTime()) ? new Date() : d;
+      const localDate = raw.localDate || localDateKey(valid);
+      const localTime = raw.localTime || localTimeFullLabel(valid);
+      const localDateTime = raw.localDateTime || `${localDate} ${localTime}`;
+      putEntry({
+        id: raw.id || `we-${valid.getTime()}`,
+        capturedAt: raw.capturedAt || valid.toISOString(),
+        localDate,
+        localTime,
+        localDateTime,
+        ts: Number(raw.ts) || valid.getTime(),
+        stations,
+      });
+    }
+  }
+
+  // 若当前快照含有效底码数值，确保作为最新记录并入历史
+  const hasCurrentValues = Object.values(currentWe || {}).some((st) =>
+    (st.points || []).some((pt) => [...pt.up, ...pt.down].some((v) => v !== "—" && v !== "" && v != null))
+  );
+  if (hasCurrentValues) {
+    const d = capturedAtIso ? new Date(capturedAtIso) : new Date();
+    const valid = Number.isNaN(d.getTime()) ? new Date() : d;
+    const localDate = localDateKey(valid);
+    const localTime = localTimeFullLabel(valid);
+    const localDateTime = `${localDate} ${localTime}`;
+    putEntry({
+      id: `we-${valid.getTime()}`,
+      capturedAt: valid.toISOString(),
+      localDate,
+      localTime,
+      localDateTime,
+      ts: valid.getTime(),
+      stations: currentWe,
+    });
+  }
+
+  const sorted = Array.from(byKey.values())
+    .sort((a, b) => (b.ts || 0) - (a.ts || 0))
+    .slice(0, 600);
+
+  writeJson(KEYS.weMeteringHistory, sorted);
+  return sorted;
 }

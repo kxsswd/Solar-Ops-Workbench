@@ -1,4 +1,4 @@
-// 运行期状态存储：告警历史（JSONL 追加）+ 功率/发电量时序历史 + 文档索引状态
+// 运行期状态存储：告警历史（JSONL 追加）+ 功率/发电量时序历史 + WE 计量底码历史（JSONL 追加）+ 文档索引状态
 import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -8,9 +8,21 @@ const WORK_DIR = process.env.SOLAR_DATA_DIR || __dirname;
 const DATA = path.join(WORK_DIR, 'data');
 const ALARM_FILE = path.join(DATA, 'alarm-history.jsonl');
 const TELEMETRY_FILE = path.join(DATA, 'telemetry-history.json');
+const WE_HISTORY_FILE = path.join(DATA, 'we-metering-history.jsonl');
 const INDEX_FILE = path.join(DATA, 'index-state.json');
+const GOODWE_MIN_CAPACITY_KWP = 195;
 
 let seen = null;
+
+function formatLocalParts(atIso = new Date().toISOString()) {
+  const d = new Date(atIso);
+  const valid = Number.isNaN(d.getTime()) ? new Date() : d;
+  const pad = (n) => String(n).padStart(2, '0');
+  const localDate = `${valid.getFullYear()}-${pad(valid.getMonth() + 1)}-${pad(valid.getDate())}`;
+  const localTime = `${pad(valid.getHours())}:${pad(valid.getMinutes())}:${pad(valid.getSeconds())}`;
+  const localDateTime = `${localDate} ${localTime}`;
+  return { valid, localDate, localTime, localDateTime, ts: valid.getTime() };
+}
 
 function listAlarms(snapshot) {
   const out = [];
@@ -28,6 +40,10 @@ function listAlarms(snapshot) {
       });
     }
     for (const st of (p.stations || [])) {
+      if (p.id === 'goodwe') {
+        const cap = Number(st.capacityKwp || 0);
+        if (cap > 0 && cap < GOODWE_MIN_CAPACITY_KWP) continue;
+      }
       const stAlarms = Array.isArray(st.alarms) ? st.alarms : [];
       for (const a of stAlarms) {
         out.push({
@@ -128,12 +144,9 @@ export function readTelemetryHistory() {
 export function recordTelemetry(snapshot, atIso = new Date().toISOString()) {
   try {
     const store = readTelemetryHistory();
-    const d = new Date(atIso);
-    const valid = Number.isNaN(d.getTime()) ? new Date() : d;
+    const { valid, localDate: dayKey, ts } = formatLocalParts(atIso);
     const pad = (n) => String(n).padStart(2, '0');
-    const dayKey = `${valid.getFullYear()}-${pad(valid.getMonth() + 1)}-${pad(valid.getDate())}`;
     const tLabel = `${dayKey} ${pad(valid.getHours())}:${pad(valid.getMinutes())}`;
-    const ts = valid.getTime();
 
     let totalKw = 0;
     let totalKwh = 0;
@@ -142,6 +155,10 @@ export function recordTelemetry(snapshot, atIso = new Date().toISOString()) {
     for (const p of snapshot?.platforms || []) {
       for (const st of p.stations || []) {
         if (!st?.name) continue;
+        if (p.id === 'goodwe') {
+          const cap = Number(st.capacityKwp || 0);
+          if (cap > 0 && cap < GOODWE_MIN_CAPACITY_KWP) continue;
+        }
         const pw = Number((Number(st.powerKw) || 0).toFixed(2));
         const en = Number((Number(st.todayKwh) || 0).toFixed(2));
         totalKw += pw;
@@ -187,6 +204,70 @@ export function recordTelemetry(snapshot, atIso = new Date().toISOString()) {
   }
 }
 
+export function appendWeMeteringHistory(wePlatform, atIso = new Date().toISOString()) {
+  try {
+    const stations = Array.isArray(wePlatform?.stations) ? wePlatform.stations : [];
+    if (!stations.length) return false;
+    const hasAnyValue = stations.some((st) =>
+      (st.points || []).some((pt) => Object.values(pt.values || {}).some((v) => v != null && v !== ''))
+    );
+    if (!hasAnyValue) return false;
+
+    const { localDate, localTime, localDateTime, ts } = formatLocalParts(atIso);
+    const id = `we-${ts}-${Math.random().toString(36).slice(2, 7)}`;
+
+    // 防止 30 秒内完全相同的重复落盘
+    try {
+      if (fs.existsSync(WE_HISTORY_FILE)) {
+        const lines = fs.readFileSync(WE_HISTORY_FILE, 'utf8').trim().split('\n').filter(Boolean);
+        if (lines.length) {
+          const last = JSON.parse(lines[lines.length - 1]);
+          if (last && Math.abs((last.ts || 0) - ts) < 30000 && JSON.stringify(last.stations) === JSON.stringify(stations)) {
+            return false;
+          }
+        }
+      }
+    } catch {}
+
+    const record = {
+      id,
+      capturedAt: atIso,
+      localDate,
+      localTime,
+      localDateTime,
+      ts,
+      stations,
+    };
+    fs.mkdirSync(DATA, { recursive: true });
+    fs.appendFileSync(WE_HISTORY_FILE, JSON.stringify(record) + '\n', 'utf8');
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+export function readWeMeteringHistory({ date = '', days = 180, limit = 1000 } = {}) {
+  const cutoff = Date.now() - days * 86400000;
+  const out = [];
+  try {
+    if (fs.existsSync(WE_HISTORY_FILE)) {
+      for (const line of fs.readFileSync(WE_HISTORY_FILE, 'utf8').split('\n')) {
+        if (!line.trim()) continue;
+        try {
+          const rec = JSON.parse(line);
+          if (!rec || !Array.isArray(rec.stations)) continue;
+          if (date && rec.localDate !== date) continue;
+          if (!date && Number.isFinite(rec.ts) && rec.ts < cutoff) continue;
+          out.push(rec);
+        } catch {}
+      }
+    }
+  } catch {}
+  out.sort((a, b) => (b.ts || 0) - (a.ts || 0));
+  const dates = Array.from(new Set(out.map((r) => r.localDate).filter(Boolean))).sort().reverse();
+  return { total: out.length, dates, records: out.slice(0, limit) };
+}
+
 export function alarmTrend(days = 30) {
   const buckets = new Map();
   const today = new Date();
@@ -215,4 +296,4 @@ export function writeIndexState(patch = {}) {
   return state;
 }
 
-export { ALARM_FILE, TELEMETRY_FILE, INDEX_FILE };
+export { ALARM_FILE, TELEMETRY_FILE, WE_HISTORY_FILE, INDEX_FILE };

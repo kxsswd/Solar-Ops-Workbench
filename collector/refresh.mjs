@@ -1215,7 +1215,15 @@ async function collectGoodwe() {
       api = makeApi(token);
       found = await resolveStations();
     }
-    console.log(`[goodwe] matched ${found.length}/${names.length}: ${found.map((x) => x.name).join(' | ')}`);
+    const minCapacityKwp = Number(CREDS?.goodwe?.minCapacityKwp ?? 195);
+    const rawFoundCount = found.length;
+    if (!names.length && Number.isFinite(minCapacityKwp) && minCapacityKwp > 0) {
+      found = found.filter((item) => {
+        const cap = Number(item.pvInstallP ?? item.installedPower ?? item.capacity ?? 0);
+        return Number.isFinite(cap) && cap >= minCapacityKwp;
+      });
+    }
+    console.log(`[goodwe] capacity filter (>=${minCapacityKwp}kWp): kept ${found.length}/${rawFoundCount} stations: ${found.map((x) => x.name).join(' | ')}`);
     await ctx.storageState({ path: path.join(AUTH, 'goodwe.json') }).catch(() => {});
     const stations = found.map((item) => ({
       name: item.name,
@@ -1263,7 +1271,7 @@ async function collectGoodwe() {
     const ownAlarms = alarmList.filter((a) => actualNames.some((n) => matchName(n, a.stationname)));
     const alarmCount = ownAlarms.length;
     const alarms = ownAlarms.map((a) => ({ platform: '固德威（总）', station: a.stationname, level: a.alarmLevel?.includes('Fault') ? 'fault' : 'warning', title: a.warningNameZh || '设备告警', detail: `${a.deviceName || ''} · ${a.warningNameZh || ''}`, time: a.happentimes || '当前' }));
-    if (!stations.length) throw new Error('固德威指定电站读取失败');
+    if (!stations.length) throw new Error(`固德威未匹配到容量 ≥ ${minCapacityKwp} kWp 的电站（原始共 ${rawFoundCount} 站）`);
     const old = snapshot.platforms.find((p) => p.id === 'goodwe') || { id: 'goodwe', name: '固德威（总）', short: '固德威', stations: [], capacityKwp: 0, powerKw: 0, todayKwh: 0 };
     return {
       ...old,
@@ -1611,6 +1619,12 @@ const wePromise = (async () => {
     snapshot.wePlatform = data;
     delete snapshot.weHistory;
     await writeJsonAtomic(SNAPSHOT, snapshot);
+    try {
+      const { appendWeMeteringHistory } = await import('./ops-store.mjs');
+      appendWeMeteringHistory(data, nowIso);
+    } catch (histErr) {
+      console.error('[ops-store] we history append failed:', histErr?.message || histErr);
+    }
     return { ok: true, data };
   } catch (error) {
     timings.we = Date.now() - t;

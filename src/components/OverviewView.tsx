@@ -582,13 +582,6 @@ export const OverviewView: React.FC<Props> = ({
               const sbCnt = st.inverters.filter((d) => d.status === "standby").length;
               const warnCnt = st.inverters.filter((d) => d.status === "warning").length;
               const offCnt = st.inverters.filter((d) => d.status === "offline").length;
-              const diag =
-                st.status === "warning" || st.status === "offline"
-                  ? diagnoseDeviceOrStation(st.status, st.alarms[0]?.msg || "", {
-                      alarmCount: st.alarmCount,
-                      offlineDevices: st.offlineDevices,
-                    })
-                  : null;
               return (
                 <button
                   key={st.id}
@@ -629,11 +622,6 @@ export const OverviewView: React.FC<Props> = ({
                           : "逆变器 0 台"}
                       </span>
                     </div>
-                    {diag && (
-                      <div className="text-[11px] text-amber-800 mt-1 truncate">
-                        诊断：{diag.title} — {diag.summary}
-                      </div>
-                    )}
                   </div>
                   <ChevronRight className="w-4 h-4 text-slate-400 shrink-0" />
                 </button>

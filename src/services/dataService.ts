@@ -17,11 +17,16 @@ import {
   loadCachedLedger,
   loadCachedRawLive,
   loadCachedSnapshot,
+  localDateKey,
   mergeAndSaveAlarmHistory,
+  mergeAndSaveWeMeteringHistory,
+  normalizeRawWeStations,
   recordTelemetrySnapshot,
   saveCachedRawLive,
   saveCachedSnapshot,
 } from "../utils/storage";
+
+const GOODWE_MIN_CAPACITY_KWP = 195;
 
 export interface BridgeHealthInfo {
   ok: boolean;
@@ -120,7 +125,18 @@ export function mergeRawSnapshotWithLedger(
   ledger: LedgerBundle | null,
   sourceLabel: string
 ): WorkbenchSnapshot {
-  const livePlatforms: any[] = Array.isArray(rawLive?.platforms) ? rawLive.platforms : [];
+  const livePlatforms: any[] = (Array.isArray(rawLive?.platforms) ? rawLive.platforms : []).map((p: any) => {
+    if (p?.id !== "goodwe") return p;
+    const keptStations = (p.stations || []).filter((s: any) => {
+      const cap = Number(s?.capacityKwp ?? 0);
+      return !Number.isFinite(cap) || cap <= 0 || cap >= GOODWE_MIN_CAPACITY_KWP;
+    });
+    const keptNames = new Set(keptStations.map((s: any) => String(s?.name || "")));
+    const keptAlarms = (p.alarms || []).filter(
+      (a: any) => !a?.station || a.station === "平台汇总" || keptNames.has(String(a.station))
+    );
+    return { ...p, stations: keptStations, alarms: keptAlarms };
+  });
   const liveMap = new Map<string, any>(livePlatforms.map((p) => [p.id, p]));
   const baseStations: StationRow[] = (ledger?.stations || []).map((s) => ({
     ...s,
@@ -609,32 +625,20 @@ export function mergeRawSnapshotWithLedger(
     String(b.time).localeCompare(String(a.time))
   );
 
-  const weMetering: Record<string, WeMeteringStation> = {};
-  for (const ws of rawLive?.wePlatform?.stations || []) {
-    const key = /红旗/.test(ws.name) ? "hongqi" : /鼎智/.test(ws.name) ? "dingzhi" : ws.id || ws.name;
-    weMetering[key] = {
-      name: ws.name,
-      points: (ws.points || []).map((pt: any) => {
-        const v = pt.values || {};
-        return {
-          name: pt.name,
-          sub: pt.deviceName || "",
-          up: [v.upTotal, v.upSharp, v.upPeak, v.upFlat, v.upValley].map((x) => (x == null ? "—" : x)),
-          down: [v.downTotal, v.downSharp, v.downPeak, v.downFlat, v.downValley].map((x) => (x == null ? "—" : x)),
-        };
-      }),
-      missingCount: (ws.points || []).reduce(
-        (acc: number, pt: any) => acc + Object.values(pt.values || {}).filter((v) => v == null).length,
-        0
-      ),
-    };
-  }
+  const weMetering: Record<string, WeMeteringStation> = normalizeRawWeStations(rawLive?.wePlatform?.stations || []);
+  const weCapturedAt =
+    rawLive?.wePlatform?.lastUpdated || rawLive?.meta?.lastRefreshAt || rawLive?.meta?.generatedAt || null;
+  const weMeteringHistory = mergeAndSaveWeMeteringHistory(
+    weMetering,
+    rawLive?.weMeteringHistory,
+    weCapturedAt
+  );
 
   const alarmHistory = mergeAndSaveAlarmHistory(historyAlarms, rawLive?.alarmHistory);
 
   const builtSnapshot: WorkbenchSnapshot = {
     meta: {
-      date: new Date().toISOString().slice(0, 10),
+      date: localDateKey(),
       lastRefreshAt: rawLive?.meta?.lastRefreshAt || rawLive?.meta?.generatedAt || null,
       sourceLabel,
       refreshMessage: rawLive?.meta?.refreshMessage,
@@ -646,11 +650,12 @@ export function mergeRawSnapshotWithLedger(
     historyAlarms,
     alarmHistory,
     weMetering,
+    weMeteringHistory,
     payments: ledger?.payments || [],
   };
 
   if (rawLive) {
-    recordTelemetrySnapshot(builtSnapshot, rawLive?.telemetryHistory);
+    builtSnapshot.telemetryHistory = recordTelemetrySnapshot(builtSnapshot, rawLive?.telemetryHistory);
   }
 
   return builtSnapshot;
