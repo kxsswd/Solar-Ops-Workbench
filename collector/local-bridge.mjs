@@ -18,6 +18,7 @@ const CAPTCHA_ANSWER_FILE = path.join(DATA_DIR, "captcha-answer.json");
 const CAPTCHA_RESULT_FILE = path.join(DATA_DIR, "captcha-result.json");
 const PORT = Number(process.env.PORT || 18787);
 const API_TOKEN = process.env.SOLAR_API_TOKEN || "";
+const BRIDGE_VERSION = "1.0.9";
 
 fs.mkdirSync(DATA_DIR, { recursive: true });
 
@@ -135,6 +136,7 @@ const server = http.createServer(async (req, res) => {
     }
     return sendJson(res, 200, {
       ok: true,
+      version: BRIDGE_VERSION,
       mode: "embedded-local-collector",
       refreshing,
       lastStartedAt,
@@ -146,6 +148,16 @@ const server = http.createServer(async (req, res) => {
       logs: recentLogs.slice(-15),
       lastResult,
     });
+  }
+
+  if (url.pathname === "/api/shutdown" && req.method === "POST") {
+    const remote = req.socket?.remoteAddress || "";
+    if (!remote.includes("127.0.0.1") && !remote.includes("::1") && !remote.includes("::ffff:127.0.0.1")) {
+      return sendJson(res, 403, { ok: false, error: "仅允许本机关闭采集引擎" });
+    }
+    sendJson(res, 200, { ok: true, message: "正在关闭旧版采集引擎" });
+    setTimeout(() => process.exit(0), 120);
+    return;
   }
 
   if (url.pathname === "/api/snapshot" && req.method === "GET") {

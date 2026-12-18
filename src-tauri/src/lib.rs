@@ -431,16 +431,27 @@ async fn ensure_embedded_collector(app: AppHandle) -> Result<EmbeddedCollectorSt
         .build()
         .map_err(|e| e.to_string())?;
 
+    let expected_ver = env!("CARGO_PKG_VERSION");
     if let Ok(resp) = client.get(&health_url).send().await {
         if resp.status().is_success() {
             let txt = resp.text().await.unwrap_or_default();
             if txt.contains("embedded-local-collector") {
-                return Ok(EmbeddedCollectorStatus {
-                    ok: true,
-                    embedded: true,
-                    url,
-                    message: "本地内置采集引擎运行中".to_string(),
-                });
+                let running_ver = serde_json::from_str::<serde_json::Value>(&txt)
+                    .ok()
+                    .and_then(|v| v.get("version").and_then(|s| s.as_str()).map(|s| s.to_string()))
+                    .unwrap_or_default();
+                if running_ver == expected_ver {
+                    return Ok(EmbeddedCollectorStatus {
+                        ok: true,
+                        embedded: true,
+                        url,
+                        message: format!("本地内置采集引擎运行中 (v{})", running_ver),
+                    });
+                }
+                // 检测到旧版内置采集引擎残留，先优雅关闭再拉起新版
+                let shutdown_url = format!("{}/api/shutdown", url);
+                let _ = client.post(&shutdown_url).send().await;
+                tokio::time::sleep(std::time::Duration::from_millis(600)).await;
             }
         }
     }

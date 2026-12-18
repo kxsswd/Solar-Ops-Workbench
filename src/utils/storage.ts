@@ -292,14 +292,38 @@ export function recordTelemetrySnapshot(
 ): TelemetryHistoryStore {
   const store = loadTelemetryHistory();
 
-  // 1. 合并后端持久化的历史日发电量与采样点
+  // 建立「平台站名 / 简称 → 台账编号 st.id」映射表，解决后端按站名存、前端按 ID 查的键名错位与重复累加问题
+  const normKey = (s: string) =>
+    String(s || "")
+      .replace(/\s+/g, "")
+      .replace(/[（）()\[\]【】\-_.·]/g, "")
+      .replace(/\d+(?:\.\d+)?\s*(?:mwp|kwp|mw|kw)/gi, "")
+      .replace(/分布式光伏发电项目|分布式光伏电站|分布式光伏|光伏发电项目|光伏电站|光伏项目|发电项目|项目|场站|电站|有限责任公司|股份有限公司|有限公司|公司/g, "")
+      .toLowerCase();
+  const resolveStationId = (rawKey: string): string => {
+    const list = snapshot.stations || [];
+    if (list.some((s) => s.id === rawKey)) return rawKey;
+    const nk = normKey(rawKey);
+    if (!nk) return rawKey;
+    const hit = list.find((s) => {
+      if (s.short === rawKey || s.full === rawKey) return true;
+      if ((s.platforms || []).some((p) => p.platName === rawKey || normKey(p.platName) === nk)) return true;
+      const sn = normKey(s.short);
+      const fn = normKey(s.full);
+      return (sn.length >= 2 && (nk.includes(sn) || sn.includes(nk))) || (fn.length >= 3 && (nk.includes(fn) || fn.includes(nk)));
+    });
+    return hit ? hit.id : rawKey;
+  };
+
+  // 1. 合并后端持久化的历史日发电量与采样点（统一映射为 st.id）
   if (backendTelemetry?.dailyEnergy) {
     for (const [day, rec] of Object.entries(backendTelemetry.dailyEnergy)) {
       if (!rec) continue;
       const cur = store.dailyEnergy[day] || { totalKwh: 0, stations: {} };
       const mergedStations = { ...cur.stations };
-      for (const [sid, val] of Object.entries(rec.stations || {})) {
-        mergedStations[sid] = Math.max(Number(mergedStations[sid]) || 0, Number(val) || 0);
+      for (const [rawKey, val] of Object.entries(rec.stations || {})) {
+        const mappedId = resolveStationId(rawKey);
+        mergedStations[mappedId] = Math.max(Number(mergedStations[mappedId]) || 0, Number(val) || 0);
       }
       store.dailyEnergy[day] = {
         totalKwh: Math.max(Number(cur.totalKwh) || 0, Number(rec.totalKwh) || 0),
@@ -311,7 +335,12 @@ export function recordTelemetrySnapshot(
     const existingTs = new Set(store.samples.map((s) => s.t));
     for (const pt of backendTelemetry.samples) {
       if (pt?.t && !existingTs.has(pt.t)) {
-        store.samples.push(pt);
+        const mappedStations: Record<string, number> = {};
+        for (const [rawKey, val] of Object.entries(pt.stations || {})) {
+          const mappedId = resolveStationId(rawKey);
+          mappedStations[mappedId] = Math.max(Number(mappedStations[mappedId]) || 0, Number(val) || 0);
+        }
+        store.samples.push({ ...pt, stations: mappedStations });
         existingTs.add(pt.t);
       }
     }

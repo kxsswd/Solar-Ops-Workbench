@@ -1,4 +1,4 @@
-const CACHE_NAME = "solar-ops-workbench-v1.0.0";
+const CACHE_NAME = "solar-ops-workbench-v1.0.9";
 const APP_SHELL = ["./", "./index.html", "./manifest.webmanifest", "./icon.svg", "./icon-192.png"];
 
 self.addEventListener("install", (event) => {

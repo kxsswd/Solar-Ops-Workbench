@@ -130,6 +130,43 @@ async function clickFirst(page, selectors, label) {
   await loc.click();
 }
 
+async function ensureChecked(locator) {
+  try {
+    if (!(await locator.isVisible().catch(() => false))) return false;
+    const already = await locator.evaluate((el) => {
+      if (el.tagName === 'INPUT' && el.type === 'checkbox') return Boolean(el.checked);
+      const cls = String(el.className || '');
+      if (/\b(is-checked|ant-checkbox-checked|checked)\b/.test(cls)) return true;
+      const inner = el.querySelector('input[type="checkbox"]');
+      if (inner) return Boolean(inner.checked);
+      return false;
+    }).catch(() => false);
+    if (!already) {
+      await locator.click({ force: true }).catch(() => {});
+      return true;
+    }
+    return false;
+  } catch {
+    return false;
+  }
+}
+
+function normStationKey(name) {
+  return String(name || '')
+    .toLowerCase()
+    .replace(/[（(][^）)]*[）)]/g, '')
+    .replace(/项目|分布式光伏|分布式|光伏|电站|场站|有限公司|有限责任公司|股份有限公司|公司/g, '')
+    .replace(/[\s\-_.·]/g, '');
+}
+
+function sameStationName(a, b) {
+  if (!a || !b) return false;
+  if (a === b) return true;
+  const x = normStationKey(a);
+  const y = normStationKey(b);
+  return Boolean(x && y && (x === y || (x.length >= 2 && y.length >= 2 && (x.includes(y) || y.includes(x)))));
+}
+
 async function newPage(platformId, { state = true, fastRoute = true, userAgent = null } = {}) {
   const options = {
     viewport: { width: 1600, height: 1000 },
@@ -313,12 +350,29 @@ async function collectHuawei() {
     }
     const old = snapshot.platforms.find((p) => p.id === 'huawei') || { id: 'huawei', name: '华为智能光伏', short: '华为', stations: [], capacityKwp: 0, powerKw: 0, todayKwh: 0 };
     const stations = parsed.length ? parsed : old.stations.map((s) => ({ ...s }));
-    let faultLeft = faultCount;
-    let offlineLeft = offlineCount;
-    for (const station of stations) {
-      if (faultLeft > 0) { station.status = 'warning'; faultLeft -= 1; }
-      else if (offlineLeft > 0) { station.status = 'offline'; offlineLeft -= 1; }
-      else station.status = 'normal';
+    const payloadList = stationListPayload?.data?.list || stationListPayload?.data || stationListPayload?.list;
+    let matchedFromPayload = false;
+    if (Array.isArray(payloadList) && payloadList.length) {
+      for (const station of stations) {
+        const hit = payloadList.find((it) => sameStationName(it.name || it.plantName || it.stationName, station.name));
+        if (!hit) continue;
+        matchedFromPayload = true;
+        const link = Number(hit.stationLinkStatus ?? hit.linkStatus ?? hit.status);
+        const aCnt = Number(hit.alarmCount ?? hit.faultCount ?? 0) || 0;
+        station.alarmCount = aCnt;
+        if (link === 1) station.status = 'offline';
+        else if (link === 2 || aCnt > 0) station.status = 'warning';
+        else station.status = 'normal';
+      }
+    }
+    if (!matchedFromPayload) {
+      let faultLeft = faultCount;
+      let offlineLeft = offlineCount;
+      for (const station of stations) {
+        if (faultLeft > 0) { station.status = 'warning'; faultLeft -= 1; }
+        else if (offlineLeft > 0) { station.status = 'offline'; offlineLeft -= 1; }
+        else station.status = 'normal';
+      }
     }
     await attachHuaweiDevices(page, stations, stationListPayload);
     return {
@@ -663,32 +717,49 @@ async function collectIsolarcloud() {
         const deviceTotal = Number(firstMatch(deviceText, /共\s*(\d+)\s*条/)) || 0;
         const devicePages = deviceTotal > 0 ? Math.ceil(deviceTotal / 20) : 1;
         const rawDevices = [];
-        for (let pageNo = 1; pageNo <= Math.min(devicePages, 10); pageNo += 1) {
+        let prevFirstSig = '';
+        for (let pageNo = 1; pageNo <= Math.min(devicePages, 15); pageNo += 1) {
           if (pageNo > 1) {
             const pager = page.locator('.el-pager li.number').filter({ hasText: new RegExp(`^\\s*${pageNo}\\s*$`) }).first();
-            if (await pager.count()) await pager.click();
-            else await page.locator('.btn-next').click();
-            await page.waitForTimeout(1800);
+            if (await pager.count()) await pager.click().catch(() => {});
+            else await page.locator('.btn-next:not([disabled])').first().click().catch(() => {});
+            await waitUntil(async () => {
+              const firstTxt = await page.locator('tbody tr').first().innerText().catch(() => '');
+              const sig = firstTxt.replace(/\s+/g, ' ').trim().slice(0, 80);
+              return Boolean(sig && sig !== prevFirstSig);
+            }, 5000);
+            await page.waitForTimeout(600);
           }
           const pageRows = await page.locator('tbody tr').evaluateAll((trs) => trs.filter((tr) => tr.offsetParent !== null).map((tr) => Array.from(tr.cells).map((td) => (td.innerText || '').replace(/\s+/g, ' ').trim())));
+          if (pageRows.length) prevFirstSig = pageRows[0].join(' ').slice(0, 80);
           rawDevices.push(...pageRows);
         }
+        const seenSn = new Set();
         const devices = rawDevices.filter((c) => c.length >= 7 && c[0] && c[2]).map((c) => {
           const statusText = c[3] || '';
           const powerText = c[5] || '';
+          const pVal = /kW/i.test(powerText) ? (num(powerText) || 0) : (num(powerText) || 0) / 1000;
+          const isOff = /离线|断连/.test(statusText);
+          const isWarn = /故障|告警|异常/.test(statusText);
+          const isStandby = /待机|休眠|停机/.test(statusText) || (!isOff && !isWarn && pVal <= 0);
           return {
             name: c[0],
             model: c[1],
             sn: c[2],
-            status: /离线/.test(statusText) ? 'offline' : /故障|告警/.test(statusText) ? 'warning' : 'normal',
-            runStatus: /离线/.test(statusText) ? '离线' : /故障|告警/.test(statusText) ? '告警' : '运行中',
-            pAc: /kW/.test(powerText) ? num(powerText) : num(powerText) / 1000,
+            status: isOff ? 'offline' : isWarn ? 'warning' : isStandby ? 'standby' : 'normal',
+            runStatus: statusText || (isOff ? '离线' : isWarn ? '告警' : isStandby ? '待机' : '运行中'),
+            pAc: pVal,
             todayKwh: num(c[4]) || 0,
             totalKwh: null,
             temp: null,
             stationName: c[6] || '',
             updatedAt: nowIso,
           };
+        }).filter((d) => {
+          const k = `${d.sn}|${d.name}`;
+          if (seenSn.has(k)) return false;
+          seenSn.add(k);
+          return true;
         });
         // 若冷启动阶段电站页未解析出站点，但设备列表已抓到所属电站，则自动按电站聚合并补齐
         if (devices.length) {
@@ -716,9 +787,10 @@ async function collectIsolarcloud() {
           }
         }
         stations.forEach((station) => {
-          const matched = devices.filter((d) => d.stationName === station.name);
-          // 页面改版导致明细解析为空时保留上一轮设备清单，避免整站设备“凭空消失”。
-          if (matched.length) {
+          const matched = devices.filter((d) => sameStationName(d.stationName, station.name));
+          // 页面改版或翻页抖动导致明细解析为空/严重缩水时保留上一轮更完整的设备清单
+          const prevLen = Array.isArray(station.devices) ? station.devices.length : 0;
+          if (matched.length && (prevLen === 0 || matched.length >= Math.floor(prevLen * 0.6))) {
             station.devices = matched;
             station.deviceUpdatedAt = nowIso;
           }
@@ -742,15 +814,29 @@ async function collectIsolarcloud() {
         const pageRows = await page.locator('tbody tr').evaluateAll((trs) => trs.map((tr) => Array.from(tr.cells).map((td) => (td.innerText || '').replace(/\s+/g, ' ').trim())));
         rows.push(...pageRows);
       }
+      const faultHeaders = await page.locator('thead th').evaluateAll((ths) =>
+        ths.map((th) => (th.innerText || '').replace(/\s+/g, '').trim())
+      ).catch(() => []);
+      const fCol = (re, fallback) => {
+        const idx = faultHeaders.findIndex((h) => re.test(h));
+        return idx >= 0 ? idx : fallback;
+      };
+      const iTitle = fCol(/故障名称|告警名称|名称/, 1);
+      const iType = fCol(/类型|级别/, 2);
+      const iCode = fCol(/故障码|告警码|代码/, 3);
+      const iStation = fCol(/电站|场站/, 4);
+      const iDevice = fCol(/设备名称|设备|逆变器/, 6);
+      const iModel = fCol(/型号|规格/, 7);
+      const iTime = fCol(/发生时间|时间/, 8);
       const seen = new Set();
       faultDetails = rows.map((cells) => ({
-        title: cells[1] || '故障',
-        type: cells[2] || '故障',
-        code: cells[3] || '--',
-        station: cells[4] || '',
-        device: cells[6] || '',
-        model: cells[7] || '',
-        time: cells[8] || '',
+        title: cells[iTitle] || cells[1] || '故障',
+        type: cells[iType] || cells[2] || '故障',
+        code: cells[iCode] || cells[3] || '--',
+        station: cells[iStation] || cells[4] || '',
+        device: cells[iDevice] || cells[6] || '',
+        model: cells[iModel] || cells[7] || '',
+        time: cells[iTime] || cells[8] || '',
       })).filter((item) => {
         if (!item.station || !item.time) return false;
         const key = `${item.station}|${item.device}|${item.title}|${item.time}`;
@@ -846,7 +932,7 @@ async function collectGinlong() {
         'input[type="password"]',
         'input[name="password"]',
       ], credOf('ginlong', 'password'), '锦浪密码');
-      await page.locator('.el-checkbox').last().click({ force: true }).catch(() => {});
+      await ensureChecked(page.locator('.el-checkbox').last());
       await page.locator('button:has-text("登录")').filter({ visible: true }).last().click();
       await waitUntil(async () => !page.url().includes('/login') && await hasGinlongStationRows(), 18000);
     }
@@ -897,7 +983,7 @@ async function collectGinlong() {
       return { ...station, status, powerKw };
     });
     for (const station of stations) {
-      station.devices = deviceRecords.filter((r) => r.stationName === station.name).map((r) => ({
+      station.devices = deviceRecords.filter((r) => sameStationName(r.stationName, station.name)).map((r) => ({
         name: r.name,
         sn: r.sn,
         model: r.inverterSeries || r.model,
@@ -979,16 +1065,30 @@ async function fetchGinlongDevices(page) {
 }
 
 async function collectGoodwe() {
-  const { ctx, page } = await newPage('goodwe');
+  const GOODWE_ORIGIN = 'https://cn-semsplus.goodwe.com';
+  // 若旧版 auth/goodwe.json 仅保存了国际站 semsplus.goodwe.com 缓存，自动忽略以防干扰中国区登录
+  let useState = true;
+  try {
+    const authRaw = await readFile(path.join(AUTH, 'goodwe.json'), 'utf8');
+    if (authRaw.includes('semsplus.goodwe.com') && !authRaw.includes('cn-semsplus.goodwe.com')) {
+      useState = false;
+    }
+  } catch {}
+  const { ctx, page } = await newPage('goodwe', { state: useState });
   try {
     let interceptedGoodweToken = null;
+    let lastLoginApiError = '';
     page.on('response', async (resp) => {
       try {
         const u = resp.url();
-        if (/login|crosslogin|oauth|token/i.test(u) && resp.status() === 200) {
+        if (/login|crosslogin|oauth|token/i.test(u)) {
           const j = await resp.json().catch(() => null);
           const tk = j?.data?.token || j?.data?.sp_token || j?.token || j?.data?.accessToken;
           if (tk && typeof tk === 'string') interceptedGoodweToken = tk;
+          else if (j && ((j.code != null && j.code !== 0 && j.code !== 200 && j.code !== '0' && j.code !== '200') || j.hasError)) {
+            const em = j.msg || j.message || j.errorMsg || '';
+            if (em) lastLoginApiError = String(em).trim();
+          }
         }
       } catch {}
     });
@@ -1005,26 +1105,28 @@ async function collectGoodwe() {
     };
 
     const doGoodweLogin = async () => {
-      if (!page.url().includes('#/login')) {
-        await page.goto('https://semsplus.goodwe.com/#/login', { waitUntil: 'domcontentloaded', timeout: 45000 });
+      lastLoginApiError = '';
+      if (!page.url().includes('#/login') || !page.url().includes('cn-semsplus.goodwe.com')) {
+        await page.goto(`${GOODWE_ORIGIN}/#/login`, { waitUntil: 'domcontentloaded', timeout: 45000 });
       }
       await page.locator('#account, input[placeholder*="账号"], input[placeholder*="手机"], input[placeholder*="邮箱"]').first().waitFor({ state: 'visible', timeout: 12000 }).catch(() => {});
       await page.locator('button:has-text("接受 Cookies"), button:has-text("同意")').first().click().catch(() => {});
       await fillFirst(page, ['#account', 'input[placeholder*="账号"]', 'input[placeholder*="手机"]', 'input[placeholder*="邮箱"]', 'input[type="text"]'], credOf('goodwe', 'username'), '固德威账号');
       await fillFirst(page, ['#pwd', 'input[type="password"]', 'input[placeholder*="密码"]'], credOf('goodwe', 'password'), '固德威密码');
-      const boxes = page.locator('input[type=checkbox], .el-checkbox__input, .ant-checkbox-input');
+      const boxes = page.locator('input[type=checkbox], .el-checkbox, .ant-checkbox-wrapper');
       for (let i = 0; i < await boxes.count(); i++) {
-        if (await boxes.nth(i).isVisible().catch(() => false)) {
-          await boxes.nth(i).click({ force: true }).catch(() => {});
-        }
+        await ensureChecked(boxes.nth(i));
       }
       await page.getByRole('button', { name: /登\s*录/ }).last().click({ force: true }).catch(async () => {
         await page.locator('button[type="submit"], .login-btn').first().click({ force: true });
       });
-      await waitUntil(async () => !page.url().includes('#/login') || Boolean(await readGoodweToken()), 22000);
+      await waitUntil(async () => !page.url().includes('#/login') || Boolean(await readGoodweToken()) || Boolean(lastLoginApiError), 22000);
       await page.waitForTimeout(1000);
+      if (lastLoginApiError && !(await readGoodweToken())) {
+        throw new Error(`固德威登录返回：${lastLoginApiError}`);
+      }
       const loginText = await page.locator('body').innerText().catch(() => '');
-      if (page.url().includes('#/login') && /账号或密码错误|账号不存在|密码错误|登录异常|滑块|验证/i.test(loginText)) {
+      if (page.url().includes('#/login') && /账号或密码错误|账号不存在|密码错误|登录异常|请完成安全验证|滑块验证/i.test(loginText)) {
         throw new Error('固德威账号密码错误或触发安全验证，请在设置中核对密码后重试');
       }
       if (!(await readGoodweToken())) {
@@ -1032,16 +1134,18 @@ async function collectGoodwe() {
       }
     };
 
-    await page.goto('https://semsplus.goodwe.com/#/station_monitor', { waitUntil: 'domcontentloaded', timeout: 45000 });
+    await page.goto(`${GOODWE_ORIGIN}/#/station_monitor`, { waitUntil: 'domcontentloaded', timeout: 45000 });
     await page.waitForTimeout(1500);
-    if (page.url().includes('#/login')) await doGoodweLogin();
+    if (page.url().includes('#/login') || !(await readGoodweToken())) await doGoodweLogin();
 
     const makeApi = (tk) => async (url, body) => page.evaluate(async ({ url, body, token }) => {
       const res = await fetch(url, { method: 'POST', headers: { 'Content-Type': 'application/json', token, currentlang: 'zh-CN' }, body: JSON.stringify(body), credentials: 'include' });
       return res.json();
     }, { url, body, token: tk });
 
-    const names = CREDS?.goodwe?.stationFilter || ['重庆红旗钢圈639.74kwp项目', '江苏鼎智智能1482.48kwp项目', '浙江三花汽零一号楼容量634.42kw', '宁波巨鼎'];
+    const names = Array.isArray(CREDS?.goodwe?.stationFilter) && CREDS.goodwe.stationFilter.length
+      ? CREDS.goodwe.stationFilter
+      : [];
     const normName = (value) => String(value || '')
       .toLowerCase()
       .replace(/[（(][^）)]*[）)]/g, '')
@@ -1073,6 +1177,11 @@ async function collectGoodwe() {
     };
     const resolveStations = async () => {
       const found = new Map();
+      if (!names.length) {
+        const all = await queryAllStations();
+        for (const item of all) found.set(String(item.id), item);
+        return [...found.values()];
+      }
       for (const name of names) {
         const res = await queryStation(name);
         const list = res?.data?.dataList || [];
@@ -1187,7 +1296,7 @@ async function collectHopewind() {
       await page.locator('button:has-text("接受协议")').click({ timeout: 2000 }).catch(() => {});
       await page.fill(userSel, credOf('hopewind', 'username'));
       await page.fill(passSel, credOf('hopewind', 'password'));
-      await page.locator('.el-checkbox').last().click({ force: true }).catch(() => {});
+      await ensureChecked(page.locator('.el-checkbox').last());
       const loginBtn = page.locator('.login-form-button');
       await loginBtn.waitFor({ state: 'visible', timeout: 10000 });
       await loginBtn.click({ force: true }).catch(async () => {
@@ -1196,6 +1305,28 @@ async function collectHopewind() {
       // 登录 API 成功后站点常仍停在 #/login，不自动跳转；先给页面 8 秒完成鉴权，再由外层强制打开监控页。
       await page.waitForTimeout(8000);
     };
+
+    const dynamicNodes = new Map();
+    page.on('response', async (resp) => {
+      try {
+        const u = resp.url();
+        if (!/plant|station|monitor|tree|list|overview/i.test(u) || resp.status() !== 200) return;
+        const ct = resp.headers()['content-type'] || '';
+        if (!ct.includes('json')) return;
+        const j = await resp.json().catch(() => null);
+        const walk = (node) => {
+          if (!node || typeof node !== 'object') return;
+          if (Array.isArray(node)) { node.forEach(walk); return; }
+          const n = node.plantName || node.stationName || node.name || node.title;
+          const id = node.plantId || node.stationId || node.nodeId || node.id;
+          if (n && id && String(id).length >= 6 && typeof n === 'string') {
+            dynamicNodes.set(n.trim(), String(id));
+          }
+          Object.values(node).forEach(walk);
+        };
+        walk(j);
+      } catch {}
+    });
 
     const monitorUrl = 'https://www.hopewindcloud.com/#/cloud/monitor-center/operation-monitor/index';
     await page.goto(monitorUrl, { waitUntil: 'domcontentloaded', timeout: 45000 });
@@ -1237,12 +1368,7 @@ async function collectHopewind() {
 
     const old = snapshot.platforms.find((p) => p.id === 'hopewind') || { id: 'hopewind', name: '禾望云', short: '禾望', stations: [], capacityKwp: 0, powerKw: 0, todayKwh: 0 };
     const prevStations = new Map((old?.stations || []).map((x) => [x.name, x]));
-    const hopewindNodes = {
-      '猪牌翔项目': '1954718221724753921',
-      '杭州民泰中药饮片有限公司0.999180MW分布式光伏发电项目': '1891395619555983362',
-      '浙江港航重工5.52682MW分布式光伏电站': '1869937471937335297',
-      '越仙酒厂1.20235MWp项目': '1859797031948976129',
-    };
+    const hopewindNodes = Object.fromEntries(dynamicNodes.entries());
 
     for (const st of stations) {
       const prev = prevStations.get(st.name);
@@ -1255,8 +1381,9 @@ async function collectHopewind() {
 
     // 并发打开各电站设备页并使用动态元素等待，避免 4x20s 固定空等导致逆变器数据超时丢失
     const deviceResults = await Promise.all(stations.map(async (st) => {
-      const node = hopewindNodes[st.name];
-      if (!node) return { name: st.name, error: '缺少设备页 node' };
+      const nodeEntry = Object.entries(hopewindNodes).find(([k]) => sameStationName(k, st.name));
+      const node = nodeEntry ? nodeEntry[1] : null;
+      if (!node) return { name: st.name, error: '未捕获到设备页节点 ID' };
       let dp;
       try {
         dp = await ctx.newPage();
@@ -1539,7 +1666,7 @@ await Promise.allSettled(jobs.map(async ([id, fn]) => {
     const msg = String(reason?.message || reason || '未知错误').replace(/\x1b\[[0-9;]*m/g, '').slice(0, 300);
     failures.push({ id, error: msg, stage: classifyFailure(msg), durationMs: timings[id] });
     const old = snapshot.platforms.find((p) => p.id === id);
-    if (old && old.fetchStatus !== 'error') old.fetchStatus = 'live';
+    if (old) old.fetchStatus = 'cache';
     snapshot.meta.failures = [...failures];
     snapshot.meta.generatedAt = nowIso;
     snapshot.meta.date = today;
@@ -1596,15 +1723,6 @@ await writeJsonAtomic(RESULT, {
   weOk: weResult.ok,
   weError: weResult.ok ? null : weResult.error,
 });
-try {
-  const { pushSnapshot } = await import('./push-cloudflare.mjs');
-  const pushed = await Promise.race([
-    pushSnapshot({ quiet: true }),
-    new Promise((r) => setTimeout(() => r({ ok: false, skipped: true, timeout: true }), 5000)),
-  ]);
-  if (pushed.ok) console.log(JSON.stringify({ cloudflare: pushed }, null, 2));
-} catch (error) {
-  console.error(`Cloudflare 推送失败（不影响本地快照）：${error.message || error}`);
-}
+// 本地采集快照已写入 data/snapshot.json
 console.log(JSON.stringify({ ok: true, durationMs: Date.now() - refreshT0, timings, failures, refreshedAt: nowIso }, null, 2));
 await browser.close();

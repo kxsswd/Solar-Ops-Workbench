@@ -575,9 +575,39 @@ export function mergeRawSnapshotWithLedger(
     };
   });
 
-  const historyAlarms: AlarmItem[] = stationRows
-    .flatMap((s) => s.alarms)
-    .sort((a, b) => String(b.time).localeCompare(String(a.time)));
+  const stationAlarms: AlarmItem[] = stationRows.flatMap((s) => s.alarms);
+  const platformGlobalAlarms: AlarmItem[] = [];
+  const seenGlobal = new Set<string>(stationAlarms.map((a) => `${a.platformId || ""}|${a.device}|${a.msg}`));
+  for (const lp of livePlatforms) {
+    const pdef = PV_PLATFORMS.find((p) => p.id === lp.id);
+    for (const a of lp.alarms || []) {
+      const aSt = String(a.station || "").trim();
+      if (aSt && aSt !== "平台汇总" && aSt !== "全部电站") continue;
+      const msgText =
+        a.detail && a.title && !String(a.detail).includes(String(a.title))
+          ? `${a.title}（${a.detail}）`
+          : a.title || a.msg || a.detail || "平台运行告警";
+      const devName = a.device || `${pdef?.short || lp.short || lp.id} 监测平台`;
+      const dk = `${lp.id}|${devName}|${msgText}`;
+      if (seenGlobal.has(dk)) continue;
+      seenGlobal.add(dk);
+      platformGlobalAlarms.push({
+        id: `plat-${lp.id}-a-${platformGlobalAlarms.length + 1}`,
+        sid: "",
+        short: `${pdef?.short || lp.short || lp.id}（平台汇总）`,
+        platformId: lp.id,
+        platformShort: pdef?.short || lp.short || lp.id,
+        time: String(a.time || fmtHM(lp.lastUpdated) || "当前").replace("T", " ").slice(0, 16),
+        device: devName,
+        msg: msgText,
+        level: a.level === "offline" ? "offline" : a.level === "warning" || a.level === "alarm" ? "warning" : "fault",
+        state: a.status || "待确认",
+      });
+    }
+  }
+  const historyAlarms: AlarmItem[] = [...stationAlarms, ...platformGlobalAlarms].sort((a, b) =>
+    String(b.time).localeCompare(String(a.time))
+  );
 
   const weMetering: Record<string, WeMeteringStation> = {};
   for (const ws of rawLive?.wePlatform?.stations || []) {

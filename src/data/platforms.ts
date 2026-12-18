@@ -50,7 +50,7 @@ export const PV_PLATFORMS: PlatformDef[] = [
     name: "固德威（总）",
     short: "固德威",
     color: "#D9534F",
-    url: "https://semsplus.goodwe.com/",
+    url: "https://cn-semsplus.goodwe.com/",
     needsCaptcha: false,
     desc: "SEMS+ 智慧能源",
   },

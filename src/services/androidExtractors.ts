@@ -50,7 +50,12 @@ export function buildAndroidExtractorJs(platformId: string): string {
     return cb(
       "goodwe",
       `
-      var token = localStorage.getItem('sp_token');
+      var tokenKeys = ['sp_token', 'token', 'access_token', 'Authorization', 'sems_token'];
+      var token = '';
+      for (var k = 0; k < tokenKeys.length; k++) {
+        var v = localStorage.getItem(tokenKeys[k]) || sessionStorage.getItem(tokenKeys[k]);
+        if (v && v !== 'null' && v !== 'undefined') { token = String(v).replace(/^"|"$/g, ''); break; }
+      }
       if (!token) throw new Error('未检测到固德威登录态，请先在页面完成登录');
       var res = await fetch('/web/sems/sems-plant/api/portal/stations/page', {
         method: 'POST',

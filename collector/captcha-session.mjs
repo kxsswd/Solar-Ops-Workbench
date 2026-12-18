@@ -215,8 +215,9 @@ async function collectGreenpower(page) {
             : [];
           for (const item of arr) {
             if (!item || typeof item !== 'object') continue;
-            const dName = item.deviceName || item.devName || item.name || item.inverterName || item.equipName || '';
-            if (!dName || !/逆变器|NBQ|INV|#|号/i.test(String(dName))) continue;
+            const dName = item.deviceName || item.devName || item.name || item.inverterName || item.equipName || item.sn || '';
+            const hasMetric = item.activePower != null || item.power != null || item.pac != null || item.pAc != null || item.currentPower != null || item.dayElectric != null;
+            if (!dName || (!/逆变器|NBQ|INV|#|号|SG|SUN|GW|SOFAR/i.test(String(dName)) && !hasMetric)) continue;
             const pRaw = item.activePower ?? item.power ?? item.pac ?? item.pAc ?? item.currentPower ?? item.outPower ?? item.P ?? 0;
             const pVal = Number(String(pRaw).replace(/[^\d.-]/g, ''));
             const dayRaw = item.dayElectric ?? item.todayKwh ?? item.eToday ?? item.dayPower ?? item.dailyEnergy ?? null;
@@ -256,7 +257,8 @@ async function collectGreenpower(page) {
         waitUntil: 'domcontentloaded',
         timeout: 30000,
       });
-      await page.waitForTimeout(4500);
+      await page.waitForSelector('table tbody tr, iframe', { timeout: 10000 }).catch(() => {});
+      await page.waitForTimeout(3500);
 
       // 扫描主页面及所有 iframe 中的逆变器表格（按表头动态定位功率/日发电/状态列）
       const domDevices = [];
@@ -287,7 +289,8 @@ async function collectGreenpower(page) {
                 if (cells.length < 3) continue;
                 const name = (colName >= 0 ? cells[colName] : cells[1] || cells[0] || '').trim();
                 if (!name || /^(设备|序号|合计|总计)$/.test(name)) continue;
-                if (!/逆变器|NBQ|INV|#|号/i.test(name) && !/逆变器|NBQ|INV/i.test(cells.join(' '))) continue;
+                const rowHasMetric = colPower >= 0 || colToday >= 0 || colSn >= 0 || /kW|kWh|正常|在线|待机|离线|告警/i.test(cells.join(' '));
+                if (!/逆变器|NBQ|INV|#|号|SG|SUN|GW/i.test(name) && !/逆变器|NBQ|INV/i.test(cells.join(' ')) && !rowHasMetric) continue;
                 const statusCell = colStatus >= 0 ? cells[colStatus] || '' : cells[2] || cells[3] || '';
                 const powerCell = colPower >= 0 ? cells[colPower] || '' : cells[5] || cells.find((c) => /kW/i.test(c)) || '';
                 const todayCell = colToday >= 0 ? cells[colToday] || '' : '';
@@ -434,9 +437,10 @@ async function collectZhihui(page) {
       for (const arr of candidates) {
         for (const item of arr) {
           if (!item || typeof item !== 'object') continue;
-          const dName = item.deviceName || item.devName || item.inverterName || item.equipName || item.name || '';
+          const dName = item.deviceName || item.devName || item.inverterName || item.equipName || item.name || item.sn || '';
           const dType = String(item.deviceType || item.typeName || item.category || '');
-          if (!dName || (!/逆变器|NBQ|INV|#|号/i.test(String(dName)) && !/逆变器|inverter/i.test(dType))) continue;
+          const hasMetric = item.activePower != null || item.power != null || item.currentPower != null || item.pac != null || item.dayPower != null;
+          if (!dName || (!/逆变器|NBQ|INV|#|号|SG|SUN|GW/i.test(String(dName)) && !/逆变器|inverter/i.test(dType) && !hasMetric)) continue;
           const pRaw = item.activePower ?? item.power ?? item.currentPower ?? item.pac ?? item.pAc ?? item.outPower ?? 0;
           const pVal = Number(String(pRaw).replace(/[^\d.-]/g, ''));
           const dayRaw = item.dayPower ?? item.todayKwh ?? item.dayEnergy ?? item.dailyEnergy ?? item.eToday ?? null;
@@ -494,7 +498,8 @@ async function collectZhihui(page) {
       const loc = page.getByText(label, { exact: false }).filter({ visible: true }).first();
       if ((await loc.count()) > 0) {
         await loc.click({ timeout: 2500 }).catch(() => {});
-        await page.waitForTimeout(2200);
+        await page.waitForSelector('table tbody tr, .el-table__row, .ant-table-row', { timeout: 6000 }).catch(() => {});
+        await page.waitForTimeout(1800);
         if (capturedDevices.length > 0) break;
       }
     } catch {}
@@ -518,8 +523,9 @@ async function collectZhihui(page) {
             const cells = [...r.querySelectorAll('td')].map((c) => (c.innerText || '').replace(/\s+/g, ' ').trim());
             if (cells.length < 3) continue;
             const joined = cells.join(' ');
-            if (!/逆变器|NBQ|INV|#\d+|\d+号/i.test(joined)) continue;
-            const name = cells.find((c) => /逆变器|NBQ|INV|#\d+|\d+号/i.test(c)) || cells[0];
+            const hasMetric = colP >= 0 || colDay >= 0 || colSn >= 0 || /kW|kWh|在线|离线|待机|告警/i.test(joined);
+            if (!/逆变器|NBQ|INV|#\d+|\d+号|SG|SUN|GW/i.test(joined) && !hasMetric) continue;
+            const name = cells.find((c) => /逆变器|NBQ|INV|#\d+|\d+号|SG|SUN|GW/i.test(c)) || cells[0];
             out.push({
               name,
               powerCell: colP >= 0 ? cells[colP] || '' : (joined.match(/([\d.]+)\s*kW/i) || [])[1] || '',

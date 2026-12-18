@@ -157,9 +157,46 @@ export const OverviewView: React.FC<Props> = ({
   }, [monitoredStations, selectedPlatformId]);
 
   const visibleCurrentAlarms = useMemo(() => {
-    if (!allowedSidsForPlatform) return snapshot.historyAlarms;
-    return snapshot.historyAlarms.filter((a) => !a.sid || allowedSidsForPlatform.has(a.sid));
-  }, [snapshot.historyAlarms, allowedSidsForPlatform]);
+    const baseList = Array.isArray(snapshot.historyAlarms) ? snapshot.historyAlarms : [];
+    const filtered = !allowedSidsForPlatform
+      ? baseList
+      : baseList.filter(
+          (a) =>
+            (a.sid && allowedSidsForPlatform.has(a.sid)) ||
+            (!a.sid && (!selectedPlatformId || a.platformId === selectedPlatformId))
+        );
+    // 兜底校验：确保所有处于告警/离线状态的已接入电站都有对应告警条目，杜绝“左侧有异常站但右侧显示 0 条”
+    const coveredSids = new Set(filtered.map((a) => a.sid).filter(Boolean));
+    const extras = monitoredStations
+      .filter((s) => {
+        if (s.status !== "warning" && s.status !== "offline") return false;
+        if (allowedSidsForPlatform && !allowedSidsForPlatform.has(s.id)) return false;
+        return !coveredSids.has(s.id);
+      })
+      .map((s) => {
+        const badDev = s.inverters.find((d) => d.status === "warning" || d.status === "offline");
+        const primaryPlat = s.platforms?.[0];
+        return {
+          id: `${s.id}-ui-fallback`,
+          sid: s.id,
+          short: s.short,
+          inverterId: badDev?.id,
+          platformId: primaryPlat?.id,
+          platformShort: primaryPlat?.short,
+          time: primaryPlat?.updated || snapshot.meta.lastRefreshAt?.replace("T", " ").slice(11, 16) || "当前",
+          device: badDev?.name || primaryPlat?.short || "电站监测终端",
+          msg:
+            s.status === "offline"
+              ? `整站通讯离线（离线逆变器 ${s.offlineDevices}/${s.totalDevices || 1} 台）`
+              : badDev
+              ? `逆变器 ${badDev.name} 状态异常（${badDev.runStatus}）`
+              : `监控平台报告 ${s.alarmCount || 1} 项运行告警，请核查逆变器与并网状态`,
+          level: (s.status === "offline" ? "offline" : "warning") as "offline" | "warning" | "fault",
+          state: "待处理",
+        };
+      });
+    return extras.length ? [...filtered, ...extras] : filtered;
+  }, [snapshot.historyAlarms, snapshot.meta.lastRefreshAt, allowedSidsForPlatform, selectedPlatformId, monitoredStations]);
 
   const visibleHistoricalAlarms = useMemo<HistoricalAlarmRecord[]>(() => {
     const list = snapshot.alarmHistory || [];
