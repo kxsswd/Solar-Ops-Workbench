@@ -2,7 +2,7 @@ export type RuntimePlatform = "windows" | "android" | "ios-pwa" | "web";
 
 export type DataSourceMode = "local-direct" | "hybrid-b" | "custom-server" | "demo";
 
-export type StationStatus = "offline" | "warning" | "standby" | "normal" | "unmonitored";
+export type StationStatus = "offline" | "warning" | "standby" | "normal" | "unknown" | "unmonitored";
 
 export interface DocMeta {
   code: string;
@@ -52,6 +52,7 @@ export interface StationPlatformRef {
   short: string;
   color: string;
   platName: string;
+  aliases?: string[];
   status: "normal" | "warning" | "offline";
   alarms: number;
   mode: "live" | "cache";
@@ -77,16 +78,20 @@ export interface InverterDevice {
   platformShort: string;
   platformColor: string;
   platformUrl: string;
-  status: "offline" | "warning" | "standby" | "normal";
+  status: "offline" | "warning" | "standby" | "normal" | "unknown";
   runStatus: string;
   powerKw: number;
   todayKwh: number;
   totalMwh: number;
+  totalMissing?: boolean;
   tempC: number | null;
   lastSeen: string;
   alarmCount: number;
   strings: InverterString[];
   stringsSource: string;
+  powerMissing?: boolean;
+  energyMissing?: boolean;
+  cached?: boolean;
 }
 
 export interface AlarmItem {
@@ -128,6 +133,7 @@ export interface PowerSamplePoint {
   totalKw: number;
   stations: Record<string, number>;
   inverters?: Record<string, number>;
+  partial?: boolean;
 }
 
 export interface DailyEnergyRecord {
@@ -183,6 +189,10 @@ export interface StationRow {
   totalDevices: number;
   alarms: AlarmItem[];
   unmapped?: boolean;
+  sampledAt?: string;
+  deviceNotice?: string;
+  powerMissing?: boolean;
+  energyMissing?: boolean;
 }
 
 export interface PlatformSummary {
@@ -198,6 +208,8 @@ export interface PlatformSummary {
   capKwp: number;
   powerKw: number;
   todayKwh: number;
+  powerMissingCount?: number;
+  energyMissingCount?: number;
   alarms: number;
   needsCaptcha: boolean;
 }

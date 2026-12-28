@@ -489,6 +489,8 @@ jobs:
           body: |
             ## 光伏运维工作台 ${{ needs.prepare-tag.outputs.tag }}（纯本地直采版）
 
+            **升级前请先备份。** 使用智慧光伏、WE 或锦浪电站排除项的用户，请先按[私有配置迁移说明](https://github.com/${{ github.repository }}/blob/${{ needs.prepare-tag.outputs.tag }}/PRIVATE_PLATFORM_SETUP.md)完成迁移，再覆盖安装。
+
             GitHub 仅负责软件编译与版本发布，不再参与运行或存储任何账号/数据。
 
             - **Windows 桌面版（`.exe`）**：内嵌便携 Node.js + Playwright 采集引擎（自动复用系统 Edge/Chrome），零命令行双击即用，支持 9 平台本机直采、内置验证码弹窗、局域网共享与本地资料库自动匹配。

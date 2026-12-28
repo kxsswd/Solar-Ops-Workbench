@@ -554,6 +554,15 @@ struct BridgeHttpResponse {
 }
 
 #[tauri::command]
+fn local_zhihui_url(app: AppHandle) -> Option<String> {
+    let path = app.path().app_data_dir().ok()?
+        .join("collector-data").join("data").join("platforms.local.json");
+    let raw = std::fs::read_to_string(path).ok()?;
+    let config: serde_json::Value = serde_json::from_str(raw.trim_start_matches('\u{feff}')).ok()?;
+    config.get("zhihuiUrl")?.as_str().map(str::to_owned)
+}
+
+#[tauri::command]
 async fn bridge_http(
     method: String,
     url: String,
@@ -1322,6 +1331,7 @@ pub fn run() {
             reveal_in_explorer,
             ensure_embedded_collector,
             bridge_http,
+            local_zhihui_url,
             native_direct_collect,
             check_app_update,
             download_and_run_windows_installer,

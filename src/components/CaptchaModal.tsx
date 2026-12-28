@@ -1,4 +1,4 @@
-import React, { useEffect, useState } from "react";
+import React, { useEffect, useRef, useState } from "react";
 import { AlertCircle, CheckCircle2, KeyRound, Loader2, RefreshCw, X } from "lucide-react";
 import { bridgeHttpJson } from "../services/dataService";
 
@@ -33,12 +33,15 @@ export const CaptchaModal: React.FC<Props> = ({
 
   const base = (bridgeUrl || "http://127.0.0.1:18787").trim().replace(/\/+$/, "");
 
+  const sessionId = useRef("");
   const startSession = async () => {
+    sessionId.current = "";
     setCode("");
     setState({ status: "loading", message: "正在打开平台并截取图形验证码…" });
     try {
       const res = await bridgeHttpJson<any>("POST", `${base}/api/captcha/start`, { platform: platformId });
       const data = res.data;
+      if (res.ok && data?.id) sessionId.current = data.id;
       if (!res.ok || !data?.ok) {
         setState({ status: "error", message: data?.error || `启动验证码会话失败 (HTTP ${res.status})` });
       }
@@ -56,6 +59,7 @@ export const CaptchaModal: React.FC<Props> = ({
         const res = await bridgeHttpJson<CaptchaState>("GET", `${base}/api/captcha/state`);
         if (!res.ok || closed) return;
         const st = res.data;
+        if (!sessionId.current || st.id !== sessionId.current) return;
         setState(st);
         if (st.status === "done") {
           window.clearInterval(timer);

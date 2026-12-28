@@ -235,13 +235,13 @@ export function downloadLedgerTemplate(): void {
       "组件配置", "逆变器配置", "变压器规格", "电缆型号", "运维负责人", "联系电话", "监控平台", "备注",
     ],
     [
-      "ZD-001", "示例光伏站", "示例工业园1.2MWp分布式光伏项目", "示例新能源有限公司", "示例制造厂", 1.2,
-      "浙江", "绍兴", "柯桥区", "示例工业园区88号", "2024-06-30", "10kV", "自发自用", "彩钢瓦",
-      "2180片 550Wp", "华为 10×110kW", "1250kVA", "PV1-F 4mm²", "张工", "13800000000", "华为", "",
+      "ZD-001", "示例站", "示例园区光伏电站", "示例项目公司", "示例用户", 1.2,
+      "示例省", "示例市", "示例区", "示例园区", "2024-06-30", "10kV", "自发自用", "屋顶",
+      "2180块 550Wp", "示例 10×110kW", "1250kVA", "PV1-F 4mm²", "", "", "华为", "",
     ],
   ]);
   const s2Header = ["电站编码", "电站简称", ...DEFAULT_DOCS_META.map((d) => `${d.code} ${d.name}`)];
-  const s2 = XLSX.utils.aoa_to_sheet([s2Header, ["ZD-001", "示例光伏站", ...DEFAULT_DOCS_META.map((d) => (d.core ? "是" : "否"))]]);
+  const s2 = XLSX.utils.aoa_to_sheet([s2Header, ["ZD-001", "示例站", ...DEFAULT_DOCS_META.map((d) => (d.core ? "是" : "否"))]]);
   const s3 = XLSX.utils.aoa_to_sheet([
     ["序号", "阶段", "资料编码", "资料名称", "是否必需"],
     ...DEFAULT_DOCS_META.map((d, i) => [i + 1, d.core ? "核心必备" : "补充资料", d.code, d.name, d.core ? "必填" : "选填"]),
@@ -256,7 +256,7 @@ export function downloadLedgerTemplate(): void {
   ]);
   const s6 = XLSX.utils.aoa_to_sheet([
     ["电站编码", "监控平台", "平台电站名称", "平台容量kWp", "台账容量MWp", "容量差kWp", "运行状态", "当前功率kW", "当日发电kWh", "告警数", "备注"],
-    ["ZD-001", "华为", "示例工业园光伏站", 1200, 1.2, 0, "正常", 0, 0, 0, ""],
+    ["ZD-001", "华为", "示例园区光伏电站", 1200, 1.2, 0, "正常", 0, 0, 0, ""],
   ]);
 
   XLSX.utils.book_append_sheet(wb, s1, "01 电站主表");

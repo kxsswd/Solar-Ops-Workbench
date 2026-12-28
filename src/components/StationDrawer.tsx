@@ -1,3 +1,4 @@
+import { stationPoints } from "../utils/telemetry";
 import React, { useMemo, useState } from "react";
 import { AlertTriangle, Cpu, ExternalLink, FileText, FolderOpen, Info, Search, TrendingUp, X } from "lucide-react";
 import { DocMeta, InverterDevice, LocalDocFile, StationRow, TelemetryHistoryStore } from "../types/solar";
@@ -44,11 +45,7 @@ export const StationDrawer: React.FC<Props> = ({
 
   const stationPowerPoints = useMemo<ChartPoint[]>(() => {
     if (!station) return [];
-    return (telemetryHistory.samples || []).map((pt) => ({
-      label: pt.t.slice(11, 16),
-      fullLabel: pt.t,
-      value: Number(pt.stations?.[station.id] ?? pt.stations?.[station.short] ?? pt.stations?.[station.full] ?? 0) || 0,
-    }));
+    return stationPoints(station, telemetryHistory.samples || [], "all", "");
   }, [station, telemetryHistory.samples]);
 
   if (!station) return null;
@@ -202,6 +199,7 @@ export const StationDrawer: React.FC<Props> = ({
 
           {tab === "inverters" && (
             <div className="space-y-3">
+              {station.deviceNotice && <p className="text-xs text-slate-600">{station.deviceNotice}</p>}
               {station.inverters.length > 0 && (
                 <div className="grid grid-cols-4 gap-2 text-center">
                   <button
@@ -266,8 +264,8 @@ export const StationDrawer: React.FC<Props> = ({
                         <StatusBadge status={inv.status} small />
                       </div>
                       <div className="text-xs text-slate-500 flex items-center justify-between flex-wrap gap-2">
-                        <span>SN: {inv.sn || "—"} · {inv.model}</span>
-                        <span>功率 {fmtPower(inv.powerKw)} · 日发 {fmtEnergy(inv.todayKwh)}</span>
+                        <span>序列号 {inv.sn || "未提供"} · {inv.model}</span>
+                        <span>{inv.cached ? "缓存 · " : ""}功率 {inv.powerMissing ? "未读到" : fmtPower(inv.powerKw)} · 日发 {inv.energyMissing ? "未读到" : fmtEnergy(inv.todayKwh)}</span>
                       </div>
                       <div className="text-[11px] text-slate-600 flex items-center justify-between gap-2">
                         <span className="truncate">{diag.title}：{diag.summary}</span>

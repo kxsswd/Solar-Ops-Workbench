@@ -1,3 +1,4 @@
+import { stationPoints } from "../utils/telemetry";
 import React, { useMemo, useState } from "react";
 import { BarChart3, Plus, TrendingUp, X } from "lucide-react";
 import {
@@ -287,39 +288,22 @@ export const PowerAnalysisModal: React.FC<{
       if (range === "7d") return pt.ts >= cutoff7d;
       return true;
     });
-    // 如果今日暂无点但总样本有数据，自动回退展示全部采样点
-    const source = filtered.length ? filtered : telemetry.samples || [];
-
-    if (!source.length && monitored.length > 0) {
-      const now = new Date();
-      const pad = (n: number) => String(n).padStart(2, "0");
-      const hm = `${pad(now.getHours())}:${pad(now.getMinutes())}`;
-      const full = `${todayDate} ${hm}`;
-      let liveVal = monitored.reduce((acc, s) => acc + (Number(s.powerKw) || 0), 0);
-      if (scope === "station" && activeStation) liveVal = Number(activeStation.powerKw) || 0;
-      else if (scope === "inverter" && activeInverter) liveVal = Number(activeInverter.powerKw) || 0;
-      return [{ label: hm, fullLabel: `${full}（当前实采）`, value: Number(liveVal.toFixed(2)) }];
-    }
-
-    return source.map((pt) => {
-      let val = pt.totalKw;
-      if (scope === "station" && activeStation) {
-        const platName = activeStation.platforms?.[0]?.platName || "";
-        val =
-          pt.stations?.[activeStation.id] ??
-          pt.stations?.[activeStation.short] ??
-          pt.stations?.[activeStation.full] ??
-          (platName ? pt.stations?.[platName] : undefined) ??
-          0;
-      } else if (scope === "inverter" && activeInverter) {
-        val = pt.inverters?.[activeInverter.id] ?? Number(activeInverter.powerKw) ?? 0;
-      }
-      return {
-        label: range === "today" ? pt.t.slice(11, 16) : pt.t.slice(5, 16),
-        fullLabel: pt.t,
-        value: Number(val) || 0,
-      };
+    if (scope === "station" && activeStation) return stationPoints(activeStation, telemetry.samples, range, todayDate);
+    const points = filtered.flatMap(pt => {
+      const partial = scope === "total" && pt.partial;
+      const value = scope === "inverter" ? pt.inverters?.[activeInverter?.id || ""] : pt.totalKw;
+      return value == null || !Number.isFinite(value) ? [] : [{
+        label: pt.t.slice(range === "today" ? 11 : 5, 16), fullLabel: partial ? pt.t + "（部分平台实采）" : pt.t, value,
+      }];
     });
+    if (points.length) return points;
+    if (scope === "inverter" && activeStation && activeInverter && !activeInverter.cached && !activeInverter.powerMissing) {
+      return stationPoints({ ...activeStation, powerMissing: false, powerKw: activeInverter.powerKw }, [], range, todayDate);
+    }
+    if (scope === "total" && monitored.length && monitored.every(s => !s.powerMissing && s.sampledAt === monitored[0].sampledAt)) {
+      return stationPoints({ ...monitored[0], powerKw: monitored.reduce((sum, s) => sum + s.powerKw, 0) }, [], range, todayDate);
+    }
+    return [];
   }, [telemetry.samples, range, todayDate, scope, activeStation, activeInverter, monitored]);
 
   if (!open) return null;
@@ -394,7 +378,7 @@ export const PowerAnalysisModal: React.FC<{
               >
                 {monitored.map((s) => (
                   <option key={s.id} value={s.id}>
-                    {s.id} · {s.short}（当前 {fmtPower(s.powerKw)}）
+                    {s.id} · {s.short}（当前 {s.powerMissing ? "未读到" : fmtPower(s.powerKw)}）
                   </option>
                 ))}
               </select>
@@ -407,7 +391,7 @@ export const PowerAnalysisModal: React.FC<{
                 >
                   {(activeStation?.inverters || []).map((inv) => (
                     <option key={inv.id} value={inv.id}>
-                      {inv.name}（当前 {fmtPower(inv.powerKw)} · {inv.status}）
+                      {inv.name}（当前 {inv.powerMissing ? "未读到" : fmtPower(inv.powerKw)} · {inv.status}）
                     </option>
                   ))}
                   {(!activeStation || activeStation.inverters.length === 0) && (
@@ -467,6 +451,9 @@ export const EnergyAnalysisModal: React.FC<{
       const mergedStations = { ...(prevToday.stations || {}) };
       let liveSum = 0;
       for (const s of monitored) {
+        if (s.energyMissing || !s.sampledAt || !Number.isFinite(Date.parse(s.sampledAt))) continue;
+        const sampled = new Date(s.sampledAt);
+        if (sampled.toDateString() !== now.toDateString()) continue;
         const val = Number(s.todayKwh) || 0;
         liveSum += val;
         mergedStations[s.id] = Math.max(Number(mergedStations[s.id]) || 0, val);

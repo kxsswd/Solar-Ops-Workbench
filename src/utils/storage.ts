@@ -1,3 +1,4 @@
+import { stationResolver } from "./telemetry";
 import {
   AlarmItem,
   AppSettings,
@@ -129,7 +130,10 @@ export function loadCachedSnapshot(): WorkbenchSnapshot | null {
 }
 
 export function saveCachedSnapshot(snapshot: WorkbenchSnapshot): void {
-  writeJson(KEYS.snapshot, snapshot);
+  const { telemetryHistory, alarmHistory, weMeteringHistory, ...current } = snapshot;
+  writeJson(KEYS.snapshot, { ...current, stations: current.stations.map(s => ({
+    ...s, inverters: (s.inverters || []).map(d => ({ ...d, strings: [] })),
+  })) });
 }
 
 export function loadCachedRawLive(): any | null {
@@ -223,7 +227,12 @@ export function mergeAndSaveAlarmHistory(
         msg,
         level: a.level,
       });
-      const seenAt = String(a.startTime || a.time || raw?.firstSeenAt || stamp).replace("T", " ").slice(0, 16);
+      const rawTime = String(a.startTime || a.time || "");
+      const seenAt = [rawTime, raw.firstSeenAt].reduce<string>((time, candidate) => {
+        if (time || !candidate || !/^\d{4}-\d{2}-\d{2}/.test(candidate)) return time;
+        const parsed = new Date(candidate);
+        return Number.isFinite(parsed.getTime()) ? localDateTimeLabel(parsed) : "";
+      }, "") || stamp;
       if (!map.has(key)) {
         map.set(key, {
           id: `hist-${map.size + 1}-${Date.now().toString(36)}`,
@@ -300,7 +309,7 @@ export function mergeAndSaveAlarmHistory(
     })
     .slice(0, 1200);
 
-  writeJson(KEYS.alarmHistory, result);
+  writeJson(KEYS.alarmHistory, result.slice(0, 60));
   return result;
 }
 
@@ -324,148 +333,106 @@ export function loadTelemetryHistory(): TelemetryHistoryStore {
 }
 
 export function saveTelemetryHistory(store: TelemetryHistoryStore): void {
-  if (writeJson(KEYS.telemetryHistory, store)) return;
-  // 若采样点含大量逆变器映射仍超出配额，则裁剪 48 小时前采样点的逐台逆变器字典后重试
-  const cutoff48h = Date.now() - 48 * 3600 * 1000;
-  const compacted: TelemetryHistoryStore = {
-    ...store,
-    samples: (store.samples || []).map((pt) =>
-      pt.ts < cutoff48h ? { t: pt.t, ts: pt.ts, totalKw: pt.totalKw, stations: pt.stations } : pt
-    ),
+  // Disk owns the full series. A failed cache write must never discard manual inputs.
+  const compact = {
+    manualMonthlyEnergy: store.manualMonthlyEnergy,
+    dailyEnergy: Object.fromEntries(Object.entries(store.dailyEnergy).sort(([a], [b]) => a.localeCompare(b)).slice(-14)),
+    samples: store.samples.slice(-12).map(({ inverters, ...point }) => point),
   };
-  writeJson(KEYS.telemetryHistory, compacted);
+  if (!writeJson(KEYS.telemetryHistory, compact)) {
+    writeJson(KEYS.telemetryHistory, { ...EMPTY_TELEMETRY, manualMonthlyEnergy: store.manualMonthlyEnergy });
+  }
 }
 
 export function recordTelemetrySnapshot(
   snapshot: WorkbenchSnapshot,
   backendTelemetry?: Partial<TelemetryHistoryStore> | null
 ): TelemetryHistoryStore {
-  const store = loadTelemetryHistory();
-
-  // 建立「平台站名 / 简称 → 台账编号 st.id」映射表，解决后端按站名存、前端按 ID 查的键名错位与重复累加问题
-  const normKey = (s: string) =>
-    String(s || "")
-      .replace(/\s+/g, "")
-      .replace(/[（）()\[\]【】\-_.·]/g, "")
-      .replace(/\d+(?:\.\d+)?\s*(?:mwp|kwp|mw|kw)/gi, "")
-      .replace(/分布式光伏发电项目|分布式光伏电站|分布式光伏|光伏发电项目|光伏电站|光伏项目|发电项目|项目|场站|电站|有限责任公司|股份有限公司|有限公司|公司/g, "")
-      .toLowerCase();
-  const resolveStationId = (rawKey: string): string => {
-    const list = snapshot.stations || [];
-    if (list.some((s) => s.id === rawKey)) return rawKey;
-    const nk = normKey(rawKey);
-    if (!nk) return rawKey;
-    const hit = list.find((s) => {
-      if (s.short === rawKey || s.full === rawKey) return true;
-      if ((s.platforms || []).some((p) => p.platName === rawKey || normKey(p.platName) === nk)) return true;
-      const sn = normKey(s.short);
-      const fn = normKey(s.full);
-      return (sn.length >= 2 && (nk.includes(sn) || sn.includes(nk))) || (fn.length >= 3 && (nk.includes(fn) || fn.includes(nk)));
-    });
-    return hit ? hit.id : rawKey;
+  const cache = loadTelemetryHistory();
+  const disk = Array.isArray(backendTelemetry?.samples);
+  const store: TelemetryHistoryStore = { samples: [], dailyEnergy: {}, manualMonthlyEnergy: cache.manualMonthlyEnergy };
+  const resolve = stationResolver(snapshot.stations);
+  const aliases = new Map<string, string>();
+  const canonicalNames = new Set<string>();
+  for (const station of snapshot.stations) for (const p of station.platforms || []) {
+    if (p.id !== "isolarcloud") continue;
+    canonicalNames.add(p.platName);
+    for (const alias of p.aliases || []) {
+      if (resolve(p.id + "::" + alias) === station.id) aliases.set(p.id + "::" + alias, p.id + "::" + p.platName);
+      if (resolve(alias) === station.id) aliases.set(alias, p.platName);
+    }
+  }
+  for (const name of canonicalNames) {
+    aliases.delete(name);
+    aliases.delete("isolarcloud::" + name);
+  }
+  // Project legacy keys in memory. Keep the portal's short name when both values exist.
+  const collapse = (values: Record<string, number>, devices = false) => {
+    if (!aliases.size || !values) return { values, removed: 0, duplicate: false };
+    const out = { ...values };
+    let removed = 0;
+    let duplicate = false;
+    for (const [key,value] of Object.entries(values)) {
+      const pos = devices ? key.lastIndexOf("::") : -1;
+      const canonical = aliases.get(pos > 0 ? key.slice(0,pos) : key);
+      if (!canonical) continue;
+      const next = canonical + (pos > 0 ? key.slice(pos) : "");
+      if (next === key) continue;
+      delete out[key];
+      if (Number.isFinite(out[next])) {
+        if (Number.isFinite(value)) removed += value;
+        duplicate = true;
+      } else out[next] = value;
+    }
+    return { values:out, removed, duplicate };
   };
-
-  // 1. 合并后端持久化的历史日发电量与采样点（统一映射为 st.id）
-  if (backendTelemetry?.dailyEnergy) {
-    for (const [day, rec] of Object.entries(backendTelemetry.dailyEnergy)) {
-      if (!rec) continue;
-      const cur = store.dailyEnergy[day] || { totalKwh: 0, stations: {} };
-      const mergedStations = { ...cur.stations };
-      for (const [rawKey, val] of Object.entries(rec.stations || {})) {
-        const mappedId = resolveStationId(rawKey);
-        mergedStations[mappedId] = Math.max(Number(mergedStations[mappedId]) || 0, Number(val) || 0);
-      }
-      store.dailyEnergy[day] = {
-        totalKwh: Math.max(Number(cur.totalKwh) || 0, Number(rec.totalKwh) || 0),
-        stations: mergedStations,
-      };
+  const mapStations = (source: Record<string, number>) => {
+    const mapped: Record<string, number> = {};
+    const scoped: Record<string, number> = {};
+    for (const [key, value] of Object.entries(source || {})) {
+      const sid = resolve(key);
+      if (!sid || !Number.isFinite(value)) continue;
+      if (key.includes("::")) scoped[sid] = (scoped[sid] ?? 0) + value;
+      else if (mapped[sid] === undefined || key === sid) mapped[sid] = value;
+    }
+    return { ...mapped, ...scoped };
+  };
+  for (const [day, rec] of Object.entries(backendTelemetry?.dailyEnergy ?? cache.dailyEnergy)) {
+    if (!rec) continue;
+    const projected = collapse(rec.stations);
+    const stations = mapStations(projected.values);
+    const totalKwh = Object.values(stations).reduce((s, n) => s + n, 0);
+    store.dailyEnergy[day] = { stations, totalKwh: Math.max((rec.totalKwh || 0) - projected.removed, totalKwh) };
+  }
+  const byTime = new Map<string, PowerSamplePoint>();
+  for (const pt of backendTelemetry?.samples ?? cache.samples) {
+    if (!pt?.t || !Number.isFinite(pt.ts)) continue;
+    const projected = collapse(pt.stations);
+    byTime.set(pt.t, {
+      ...pt, stations: mapStations(projected.values),
+      totalKw: projected.duplicate ? Number((pt.totalKw - projected.removed).toFixed(3)) : pt.totalKw,
+      inverters: pt.inverters ? collapse(pt.inverters,true).values : undefined,
+    });
+  }
+  // Android and imported sources may lack Bridge history. Never timestamp cached data with the view time.
+  if (!disk && snapshot.meta.lastRefreshAt) {
+    const d = new Date(snapshot.meta.lastRefreshAt);
+    const live = snapshot.stations.filter(s => s.status !== "unmonitored" && !s.powerMissing && s.sampledAt &&
+      new Date(s.sampledAt).getTime() === d.getTime() && Number.isFinite(s.powerKw));
+    if (live.length && Number.isFinite(d.getTime())) {
+      const t = localDateTimeLabel(d);
+      const stations = Object.fromEntries(live.map(s => [s.id, s.powerKw]));
+      const inverters = Object.fromEntries(live.flatMap(s => s.inverters.filter(i => !i.cached && !i.powerMissing).map(i => [i.id, i.powerKw])));
+      const totalKw = live.reduce((sum, st) => sum + st.powerKw, 0);
+      byTime.set(t, { t, ts: d.getTime(), totalKw, stations, inverters });
+      const day = localDateKey(d);
+      const daily = store.dailyEnergy[day] || { stations: {}, totalKwh: 0 };
+      for (const st of live) if (!st.energyMissing) daily.stations[st.id] = Math.max(daily.stations[st.id] || 0, st.todayKwh);
+      daily.totalKwh = Math.max(daily.totalKwh, Object.values(daily.stations).reduce((s, n) => s + n, 0));
+      store.dailyEnergy[day] = daily;
     }
   }
-  if (Array.isArray(backendTelemetry?.samples)) {
-    const existingTs = new Set(store.samples.map((s) => s.t));
-    for (const pt of backendTelemetry.samples) {
-      if (pt?.t && !existingTs.has(pt.t)) {
-        const mappedStations: Record<string, number> = {};
-        for (const [rawKey, val] of Object.entries(pt.stations || {})) {
-          const mappedId = resolveStationId(rawKey);
-          mappedStations[mappedId] = Math.max(Number(mappedStations[mappedId]) || 0, Number(val) || 0);
-        }
-        store.samples.push({ ...pt, stations: mappedStations });
-        existingTs.add(pt.t);
-      }
-    }
-  }
-
-  // 2. 记录本次实时功率与今日发电量（仅统计已接入监控平台的电站）
-  const monitored = (snapshot.stations || []).filter((s) => s.status !== "unmonitored");
-  if (monitored.length > 0) {
-    const sampleDateObj = snapshot.meta.lastRefreshAt ? new Date(snapshot.meta.lastRefreshAt) : new Date();
-    const validDate = Number.isNaN(sampleDateObj.getTime()) ? new Date() : sampleDateObj;
-    const tLabel = localDateTimeLabel(validDate);
-    const dayKey = snapshot.meta.date || localDateKey(validDate);
-    const ts = validDate.getTime();
-
-    const stationPowers: Record<string, number> = {};
-    const inverterPowers: Record<string, number> = {};
-    const stationEnergies: Record<string, number> = {};
-    let totalKw = 0;
-    let totalKwh = 0;
-
-    for (const st of monitored) {
-      const p = Number((Number(st.powerKw) || 0).toFixed(2));
-      const e = Number((Number(st.todayKwh) || 0).toFixed(2));
-      stationPowers[st.id] = p;
-      stationEnergies[st.id] = e;
-      totalKw += p;
-      totalKwh += e;
-      for (const inv of st.inverters || []) {
-        inverterPowers[inv.id] = Number((Number(inv.powerKw) || 0).toFixed(2));
-      }
-    }
-    totalKw = Number(totalKw.toFixed(2));
-    totalKwh = Number(totalKwh.toFixed(2));
-
-    // 去重：3 分钟内已有同时间点则覆盖最新值，否则追加新采样点
-    const lastIdx = store.samples.length - 1;
-    const newPoint: PowerSamplePoint = {
-      t: tLabel,
-      ts,
-      totalKw,
-      stations: stationPowers,
-      inverters: inverterPowers,
-    };
-    if (lastIdx >= 0 && Math.abs(store.samples[lastIdx].ts - ts) < 180_000) {
-      store.samples[lastIdx] = newPoint;
-    } else if (!store.samples.some((s) => s.t === tLabel)) {
-      store.samples.push(newPoint);
-    }
-
-    // 按时间升序保留最近 30 天 / 最多 1500 个点
-    const cutoff = Date.now() - 30 * 86400 * 1000;
-    store.samples = store.samples
-      .filter((s) => !Number.isFinite(s.ts) || s.ts >= cutoff)
-      .sort((a, b) => a.ts - b.ts)
-      .slice(-1500);
-
-    // 更新当日累计发电量（取当日最大累计值，防止晚间/刷新抖动回退）
-    const prevDay = store.dailyEnergy[dayKey] || { totalKwh: 0, stations: {} };
-    const nextStations = { ...prevDay.stations };
-    for (const [sid, val] of Object.entries(stationEnergies)) {
-      nextStations[sid] = Math.max(Number(nextStations[sid]) || 0, val);
-    }
-    const recomputedTotal = Number(
-      Math.max(
-        prevDay.totalKwh || 0,
-        totalKwh,
-        Object.values(nextStations).reduce((a, b) => a + b, 0)
-      ).toFixed(2)
-    );
-    store.dailyEnergy[dayKey] = {
-      totalKwh: recomputedTotal,
-      stations: nextStations,
-    };
-  }
-
+  store.samples = [...byTime.values()].sort((a, b) => a.ts - b.ts).slice(-1500);
   saveTelemetryHistory(store);
   return store;
 }
@@ -571,8 +538,8 @@ export function mergeAndSaveWeMeteringHistory(
         ? (raw.stations as Record<string, WeMeteringStation>)
         : {};
       if (!Object.keys(stations).length) continue;
-      const d = new Date(raw.capturedAt || raw.ts || Date.now());
-      const valid = Number.isNaN(d.getTime()) ? new Date() : d;
+      const valid = new Date(raw.capturedAt || raw.ts);
+      if (!Number.isFinite(valid.getTime())) continue;
       const localDate = raw.localDate || localDateKey(valid);
       const localTime = raw.localTime || localTimeFullLabel(valid);
       const localDateTime = raw.localDateTime || `${localDate} ${localTime}`;
@@ -592,9 +559,8 @@ export function mergeAndSaveWeMeteringHistory(
   const hasCurrentValues = Object.values(currentWe || {}).some((st) =>
     (st.points || []).some((pt) => [...pt.up, ...pt.down].some((v) => v !== "—" && v !== "" && v != null))
   );
-  if (hasCurrentValues) {
-    const d = capturedAtIso ? new Date(capturedAtIso) : new Date();
-    const valid = Number.isNaN(d.getTime()) ? new Date() : d;
+  if (hasCurrentValues && capturedAtIso && Number.isFinite(Date.parse(capturedAtIso))) {
+    const valid = new Date(capturedAtIso);
     const localDate = localDateKey(valid);
     const localTime = localTimeFullLabel(valid);
     const localDateTime = `${localDate} ${localTime}`;
@@ -613,6 +579,6 @@ export function mergeAndSaveWeMeteringHistory(
     .sort((a, b) => (b.ts || 0) - (a.ts || 0))
     .slice(0, 600);
 
-  writeJson(KEYS.weMeteringHistory, sorted);
+  writeJson(KEYS.weMeteringHistory, sorted.slice(0, 3));
   return sorted;
 }

@@ -1,3 +1,6 @@
+import { canonicalPlatform, parsePlantTable, attachPlantDevices, uniquePlant, readDevicePages } from "./isolarcloud.mjs";
+import { loadPlatformConfig, requireWeStations } from "./private-platforms.mjs";
+import { observeDevices, measure } from './inverter-reader.mjs';
 import { chromium } from 'playwright-core';
 import { readFile, writeFile, rename, mkdir } from 'node:fs/promises';
 import crypto from 'node:crypto';
@@ -6,6 +9,7 @@ import { loadCredentials } from './secure-credentials.mjs';
 
 const ROOT = path.dirname(new URL(import.meta.url).pathname.replace(/^\/([A-Za-z]:)/, '$1'));
 const WORK_DIR = process.env.SOLAR_DATA_DIR || ROOT;
+const localPlatforms = loadPlatformConfig(WORK_DIR);
 const SNAPSHOT = path.join(WORK_DIR, 'data', 'snapshot.json');
 const RESULT = path.join(WORK_DIR, 'data', 'refresh-result.json');
 const AUTH = path.join(WORK_DIR, 'auth');
@@ -25,6 +29,7 @@ function writeJsonAtomic(file, data) {
     await writeFile(tmp, payload, 'utf8');
     await rename(tmp, file);
   }).catch((err) => {
+    process.exitCode = 1;
     console.error(`[writeJsonAtomic] ${path.basename(file)} failed:`, err.message);
   });
   return _writeQueue;
@@ -619,129 +624,101 @@ async function collectIsolarcloud() {
     }, 18000);
     if (page.url().includes('#/login')) throw new Error('阳光云登录未完成');
     const dashText = await page.locator('body').innerText();
-    await page.getByText('电站', { exact: true }).first().click({ timeout: 8000 }).catch(() => {});
-    await waitUntil(async () => {
-      const t = await page.locator('body').innerText().catch(() => '');
-      const hasCount = /正常\s*（\d+）/.test(t) || /异常\s*（\d+）/.test(t);
-      const visRows = await page.locator('.el-table__body tbody tr, table tbody tr').evaluateAll((trs) =>
-        trs.filter((tr) => tr.offsetParent !== null && /(MWp|kWp|MW|kW|正常|故障|告警|离线)/.test(tr.innerText || '')).length
-      ).catch(() => 0);
-      return hasCount && visRows > 0;
-    }, 12000);
-    const text = await page.locator('body').innerText();
-    const lines = text.split('\n').map((s) => s.trim()).filter(Boolean);
-    const old = snapshot.platforms.find((p) => p.id === 'isolarcloud') || { id: 'isolarcloud', name: '阳光云', short: '阳光云', stations: [], capacityKwp: 0, powerKw: 0, todayKwh: 0, warningCount: 0, normalCount: 0, offlineCount: 0, note: '' };
-    const warningCount = num(firstMatch(text, /异常（(\d+)）/)) ?? num(firstMatch(text, /异常\s*（(\d+)）/)) ?? old.warningCount;
-    const normalCount = num(firstMatch(text, /正常（(\d+)）/)) ?? old.normalCount;
-    const offlineCount = num(firstMatch(text, /离线（(\d+)）/)) ?? old.offlineCount;
-    const capacityKwp = (num(firstMatch(dashText, /装机功率 \(MWp\)\s*\n?\s*([\d,.]+)/)) ?? 0) * 1000 || old.capacityKwp;
-    const powerKw = (num(firstMatch(dashText, /实时功率 \(MW\)\s*\n?\s*([\d,.]+)/)) ?? 0) * 1000 || old.powerKw;
-    const todayKwh = num(firstMatch(dashText, /当日发电 \(度\)\s*\n?\s*([\d,.]+)/)) ?? old.todayKwh;
-    const alarmBlock = dashText.slice(Math.max(0, dashText.indexOf('故障告警')), dashText.indexOf('故障告警') + 120);
-    const alarmNumbers = (alarmBlock.match(/\d+/g) || []).map(Number);
-    const faultCount = Number.isFinite(alarmNumbers[0]) ? alarmNumbers[0] : 30;
-    const alarmWarn = Number.isFinite(alarmNumbers[1]) ? alarmNumbers[1] : 3;
-    let seedStations = Array.isArray(old.stations) ? old.stations : [];
-    if (!seedStations.length) {
-      const discovered = [];
-      // 优先直接解析可见的电站表格行，避免冷启动时行序变化导致 0 站
-      const tableRows = await page.locator('.el-table__body tbody tr, table tbody tr').evaluateAll((trs) =>
-        trs
-          .filter((tr) => tr.offsetParent !== null)
-          .map((tr) => Array.from(tr.cells || []).map((td) => (td.innerText || '').replace(/\s+/g, ' ').trim()).filter(Boolean))
-      ).catch(() => []);
-      for (const cells of tableRows) {
-        const joined = cells.join(' ');
-        if (!/(MWp|kWp|MW|kW|正常|故障|告警|离线)/.test(joined)) continue;
-        if (/^日\s*一\s*二/.test(joined) || /^\d{6,}$/.test(joined.replace(/\s+/g, ''))) continue;
-        const candName = cells.find((c) => c.length >= 2 && !/^(正常|故障|告警|离线|待机|并网|已并网|--|\d+\.?\d*\s*(kW|MW|kWp|MWp|kWh|MWh|度|%)?)$/.test(c)) || '';
-        if (!candName || discovered.some((x) => x.name === candName)) continue;
-        const stStatus = /离线/.test(joined) ? 'offline' : /故障|告警|异常/.test(joined) ? 'warning' : 'normal';
-        const capM = joined.match(/([\d,.]+)\s*(MWp|kWp)/i);
-        const powM = joined.match(/([\d,.]+)\s*(MW|kW)(?!p|h)/i);
-        const kwhM = joined.match(/([\d,.]+)\s*(MWh|kWh|度)/i);
-        discovered.push({
-          name: candName,
-          status: stStatus,
-          alarmCount: 0,
-          capacityKwp: capM ? (num(capM[1]) || 0) * (/mwp/i.test(capM[2]) ? 1000 : 1) : 0,
-          powerKw: powM ? (num(powM[1]) || 0) * (/^mw$/i.test(powM[2]) ? 1000 : 1) : 0,
-          todayKwh: kwhM ? (num(kwhM[1]) || 0) * (/mwh/i.test(kwhM[2]) ? 1000 : 1) : 0,
-        });
-      }
-      if (!discovered.length) {
-        for (let i = 0; i < lines.length; i += 1) {
-          const stWord = lines[i];
-          if (stWord === '正常' || stWord === '故障' || stWord === '告警' || stWord === '离线') {
-            const candName = lines[i - 2] || lines[i - 1] || '';
-            if (candName && candName.length >= 2 && !/^(正常|故障|告警|离线|电站名称|全部|状态)$/.test(candName) && !discovered.some((x) => x.name === candName)) {
-              discovered.push({ name: candName, status: 'normal', alarmCount: 0, capacityKwp: 0, powerKw: 0, todayKwh: 0 });
-            }
-          }
-        }
-      }
-      seedStations = discovered;
-      console.log(`[isolar] cold-start discovered ${seedStations.length} stations`);
+    async function dismissSurvey(){
+      const modal = page.getByText("用户调研",{exact:true}).filter({visible:true}).first();
+      if(!await modal.waitFor({state:"visible",timeout:3500}).then(()=>true,()=>false))return;
+      const section=modal.locator("xpath=ancestor::*[.//button or .//*[contains(@class,'close')]][1]");
+      const btn=section.locator('button[aria-label="Close"],button[aria-label="关闭"],.el-dialog__headerbtn,[class*="close"]:visible').first();
+      if(await btn.isVisible())await btn.click({timeout:3000});
+      else await page.keyboard.press("Escape");
+      await modal.waitFor({state:"hidden",timeout:3000});
     }
-    const stations = seedStations.map((station) => {
-      const idx = lines.findIndex((line) => line === station.name || (line.startsWith(station.name) && line.length <= station.name.length + 2));
-      let status = station.status;
-      let alarmCount = station.alarmCount;
-      let capacityKwp = station.capacityKwp;
-      let powerKw = station.powerKw;
-      let todayKwh = station.todayKwh;
-      if (idx >= 0) {
-        let cursor = idx + 2;
-        if (lines[cursor] === '正常' || lines[cursor] === '故障' || lines[cursor] === '告警' || lines[cursor] === '离线') {
-          status = lines[cursor] === '离线' ? 'offline' : lines[cursor] === '正常' ? 'normal' : 'warning';
-          const countMatch = (lines[cursor + 1] || '').match(/^\((\d+)\)$/);
-          if (countMatch) alarmCount = Number(countMatch[1]);
-          cursor += countMatch ? 2 : 1;
-          const capText = lines[cursor + 1] || '';
-          const powerText = lines[cursor + 2] || '';
-          const todayText = lines[cursor + 3] || '';
-          if (/MWp|kWp/.test(capText)) capacityKwp = num(capText) * (/MWp/.test(capText) ? 1000 : 1);
-          if (/MW|kW/.test(powerText) && !/^--/.test(powerText)) powerKw = num(powerText) * (/MW(?!p)/.test(powerText) ? 1000 : 1);
-          if (/度|MWh|kWh/.test(todayText) && !/^--/.test(todayText)) todayKwh = num(todayText) * (/MWh/.test(todayText) ? 1000 : 1);
-        }
-      }
-      return { ...station, status, alarmCount, capacityKwp, powerKw, todayKwh };
+    await dismissSurvey();
+    async function openSection(label) {
+      const menu = page.locator('.main-menu .menu-item:visible').filter({ hasText:label });
+      await menu.first().waitFor({state:"visible",timeout:15000});
+      const target = (await menu.all()).filter(Boolean);
+      const active = [];
+      for (const item of target) if ((await item.innerText()).trim() === label) active.push(item);
+      if (active.length !== 1) throw new Error("未找到唯一的阳光云菜单");
+      await active[0].click({timeout:9000});
+      await page.waitForFunction(name => [...document.querySelectorAll('.main-menu .menu-item-select')]
+        .some(el => el.offsetParent && el.innerText.trim() === name),label,{timeout:10000});
+    }
+    await openSection("电站");
+    const old = snapshot.platforms.find(p => p.id === 'isolarcloud') || {id:'isolarcloud',name:'阳光云',short:'阳光云',stations:[]};
+    const previous = canonicalPlatform(old);
+    const readRows = async () => page.evaluate(() => {
+      const visible = e => !!e.offsetParent && e.getBoundingClientRect().height > 0;
+      const table = [...document.querySelectorAll('.el-table,table')].find(t =>
+        visible(t) && /电站名称|场站名称/.test(t.querySelector('thead')?.innerText || '') &&
+        /装机/.test(t.querySelector('thead')?.innerText || ''));
+      if (!table) return {headers:[],rows:[],total:0};
+      const headers = [...table.querySelectorAll('thead tr:first-child th')].map(th=>th.innerText.trim());
+      const rows = [...table.querySelectorAll('tbody tr')].filter(visible).map(tr=>[...tr.cells].map(c=>c.innerText.trim()));
+      const total = Number(document.body.innerText.match(/共\s*(\d+)\s*条/)?.[1] || 0);
+      return { headers, rows, total };
     });
+    const stations = [];
+    let first = "", expected = 0;
+    for (let n=1;n<=30;n++) {
+      let batch;
+      const ready = await waitUntil(async () => {
+        batch = await readRows();
+        return batch.rows.length > 0 && batch.rows[0][0] !== first;
+      },12000);
+      if (!ready) throw new Error('阳光云站表未加载，保留旧快照');
+      first = batch.rows[0][0];
+      expected = Math.max(expected,batch.total);
+      const rows = parsePlantTable(batch.headers,batch.rows);
+      if (!rows.length || rows.some(row=>!row.capacityKwp)) throw new Error("阳光云站表字段不完整");
+      stations.push(...rows);
+      const next = page.locator('.el-pagination:visible .btn-next:not([disabled])').first();
+      if ((expected && stations.length >= expected) || !(await next.isVisible())) break;
+      await next.click({timeout:4000});
+    }
+    if ((expected && expected !== stations.length) || new Set(stations.map(s=>s.name)).size !== stations.length) {
+      throw new Error("阳光云站表不完整或同名站无法区分，已保留上次快照");
+    }
+    for (const station of stations) {
+      const before = uniquePlant(previous.stations || [],station.name);
+      if (!before) continue;
+      station.aliases = [...new Set([...station.aliases,...(before.aliases || [])])].filter(name =>
+        name !== station.name && !stations.some(other=>other!==station && other.name===name));
+      station.devices = before.devices || [];
+      station.deviceUpdatedAt = before.deviceUpdatedAt;
+      station.deviceError = "本次未核实设备清单，显示上次缓存";
+    }
+    const total = key => Number(stations.reduce((sum,s)=>sum+(s[key] || 0),0).toFixed(3));
+    const capacityKwp = total("capacityKwp");
+    const powerKw = total("powerKw");
+    const todayKwh = total("todayKwh");
+    const warningCount = stations.filter(s=>s.status==="warning").length;
+    const offlineCount = stations.filter(s=>s.status==="offline").length;
+    const normalCount = stations.length - warningCount - offlineCount;
+    const alarmBlock = dashText.match(/告警信息[\s\S]{0,120}/)?.[0] || "";
+    const alarmNumbers = (alarmBlock.match(/\d+/g) || []).map(Number);
+    const faultCount = total("alarmCount");
+    const alarmWarn = alarmNumbers[1] || 0;
     let faultDetails = [];
     let faultTotal = 0;
     try {
-      await page.getByText('设备', { exact: true }).first().click({ timeout: 8000 });
-      await page.waitForTimeout(2500);
       try {
+        await openSection('设备');
+        await page.waitForFunction(()=>[...document.querySelectorAll('tbody tr')].some(tr=>
+          tr.offsetParent && tr.cells.length>=7 && tr.cells[2].innerText.trim() && /序列号|设备SN|设备名称/i.test(document.querySelector('thead')?.innerText || ''))
+          && /共\s*[1-9]\d*\s*条/.test(document.body.innerText),null,{timeout:18000});
         const deviceText = await page.locator('body').innerText();
         const deviceTotal = Number(firstMatch(deviceText, /共\s*(\d+)\s*条/)) || 0;
-        const devicePages = deviceTotal > 0 ? Math.ceil(deviceTotal / 20) : 1;
-        const rawDevices = [];
-        let prevFirstSig = '';
-        for (let pageNo = 1; pageNo <= Math.min(devicePages, 15); pageNo += 1) {
-          if (pageNo > 1) {
-            const pager = page.locator('.el-pager li.number').filter({ hasText: new RegExp(`^\\s*${pageNo}\\s*$`) }).first();
-            if (await pager.count()) await pager.click().catch(() => {});
-            else await page.locator('.btn-next:not([disabled])').first().click().catch(() => {});
-            await waitUntil(async () => {
-              const firstTxt = await page.locator('tbody tr').first().innerText().catch(() => '');
-              const sig = firstTxt.replace(/\s+/g, ' ').trim().slice(0, 80);
-              return Boolean(sig && sig !== prevFirstSig);
-            }, 5000);
-            await page.waitForTimeout(600);
-          }
-          const pageRows = await page.locator('tbody tr').evaluateAll((trs) => trs.filter((tr) => tr.offsetParent !== null).map((tr) => Array.from(tr.cells).map((td) => (td.innerText || '').replace(/\s+/g, ' ').trim())));
-          if (pageRows.length) prevFirstSig = pageRows[0].join(' ').slice(0, 80);
-          rawDevices.push(...pageRows);
-        }
+        const rawDevices = await readDevicePages(page,deviceTotal);
         const seenSn = new Set();
         const devices = rawDevices.filter((c) => c.length >= 7 && c[0] && c[2]).map((c) => {
           const statusText = c[3] || '';
           const powerText = c[5] || '';
-          const pVal = /kW/i.test(powerText) ? (num(powerText) || 0) : (num(powerText) || 0) / 1000;
+          const pVal = measure(powerText, "W");
           const isOff = /离线|断连/.test(statusText);
           const isWarn = /故障|告警|异常/.test(statusText);
-          const isStandby = /待机|休眠|停机/.test(statusText) || (!isOff && !isWarn && pVal <= 0);
+          const isStandby = /待机|休眠|停机/.test(statusText) || (!isOff && !isWarn && pVal != null && pVal <= 0);
           return {
             name: c[0],
             model: c[1],
@@ -749,7 +726,7 @@ async function collectIsolarcloud() {
             status: isOff ? 'offline' : isWarn ? 'warning' : isStandby ? 'standby' : 'normal',
             runStatus: statusText || (isOff ? '离线' : isWarn ? '告警' : isStandby ? '待机' : '运行中'),
             pAc: pVal,
-            todayKwh: num(c[4]) || 0,
+            todayKwh: measure(c[4]),
             totalKwh: null,
             temp: null,
             stationName: c[6] || '',
@@ -761,42 +738,19 @@ async function collectIsolarcloud() {
           seenSn.add(k);
           return true;
         });
-        // 若冷启动阶段电站页未解析出站点，但设备列表已抓到所属电站，则自动按电站聚合并补齐
-        if (devices.length) {
-          const byStation = new Map();
-          for (const d of devices) {
-            if (!d.stationName) continue;
-            if (!byStation.has(d.stationName)) byStation.set(d.stationName, []);
-            byStation.get(d.stationName).push(d);
-          }
-          for (const [sName, sDevs] of byStation.entries()) {
-            if (!stations.some((s) => s.name === sName)) {
-              const allOff = sDevs.every((d) => d.status === 'offline');
-              const anyWarn = sDevs.some((d) => d.status === 'warning' || d.status === 'offline');
-              stations.push({
-                name: sName,
-                status: allOff ? 'offline' : anyWarn ? 'warning' : 'normal',
-                alarmCount: 0,
-                capacityKwp: 0,
-                powerKw: Number(sDevs.reduce((acc, d) => acc + (Number(d.pAc) || 0), 0).toFixed(2)),
-                todayKwh: Number(sDevs.reduce((acc, d) => acc + (Number(d.todayKwh) || 0), 0).toFixed(2)),
-                devices: sDevs,
-                deviceUpdatedAt: nowIso,
-              });
-            }
-          }
+
+        if (!devices.length || (deviceTotal && devices.length < deviceTotal)) throw new Error("阳光云设备列表不完整");
+        const assignments = attachPlantDevices(stations, devices);
+        for (const [station, matched] of assignments) {
+          if (!matched.length && station.devices?.length) continue;
+          station.devices = matched;
+          station.deviceCount = matched.length;
+          station.deviceUpdatedAt = nowIso;
+          delete station.deviceError;
         }
-        stations.forEach((station) => {
-          const matched = devices.filter((d) => sameStationName(d.stationName, station.name));
-          // 页面改版或翻页抖动导致明细解析为空/严重缩水时保留上一轮更完整的设备清单
-          const prevLen = Array.isArray(station.devices) ? station.devices.length : 0;
-          if (matched.length && (prevLen === 0 || matched.length >= Math.floor(prevLen * 0.6))) {
-            station.devices = matched;
-            station.deviceUpdatedAt = nowIso;
-          }
-        });
-      } catch (err) {
-        console.log('isolarcloud devices', err.message);
+      } catch {
+        for (const station of stations) station.deviceError = station.devices?.length
+          ? "本次设备明细未核齐，显示上次缓存" : "未获取完整设备清单";
       }
       await page.getByText('故障列表', { exact: true }).first().click({ timeout: 8000 });
       await page.waitForTimeout(3500);
@@ -833,7 +787,7 @@ async function collectIsolarcloud() {
         title: cells[iTitle] || cells[1] || '故障',
         type: cells[iType] || cells[2] || '故障',
         code: cells[iCode] || cells[3] || '--',
-        station: cells[iStation] || cells[4] || '',
+        station: uniquePlant(stations,cells[iStation] || cells[4])?.name || cells[iStation] || cells[4] || '',
         device: cells[iDevice] || cells[6] || '',
         model: cells[iModel] || cells[7] || '',
         time: cells[iTime] || cells[8] || '',
@@ -848,7 +802,7 @@ async function collectIsolarcloud() {
       faultDetails = [];
     }
 
-    const grouped = {};
+    const grouped = Object.create(null);
     faultDetails.forEach((item) => { grouped[item.station] = (grouped[item.station] || 0) + 1; });
     if (faultDetails.length) {
       stations.forEach((station) => { station.alarmCount = grouped[station.name] || 0; });
@@ -893,6 +847,7 @@ async function collectIsolarcloud() {
       normalCount,
       warningCount,
       offlineCount,
+      stationTableVerified: true,
       alarmCount: detailed ? faultDetails.length + alarmWarn : faultCount + alarmWarn,
       alarms,
       stations,
@@ -970,9 +925,10 @@ async function collectGinlong() {
         ginSeed.push({ name: sn, status: 'normal', powerKw: 0, capacityKwp: 0, todayKwh: 0, alarmCount: 0 });
       }
     }
-    const excluded = ginSeed.filter((station) => station.name.includes('马鞍一纺'));
+    const excludedByName = station => localPlatforms.ginlongExclude.some(name => station.name.includes(name));
+    const excluded = ginSeed.filter(excludedByName);
     const stations = ginSeed
-      .filter((station) => !station.name.includes('马鞍一纺'))
+      .filter(station => !excludedByName(station))
       .map((station) => {
       const row = rows.find((r) => r.includes(station.name));
       if (!row) return station;
@@ -1042,7 +998,7 @@ async function collectGinlong() {
           };
         }),
       stations,
-      note: '已按需求排除马鞍一纺1.42MW光伏电站',
+      note: excluded.length ? '已按本机配置筛选电站' : '已读取电站列表',
     };
   } finally { await ctx.close(); }
 }
@@ -1294,7 +1250,7 @@ async function collectGoodwe() {
 
 async function collectHopewind() {
   const t0 = Date.now();
-  const { ctx, page } = await newPage('hopewind');
+  const { ctx, page } = await newPage('hopewind', { fastRoute: false });
   try {
     const login = async () => {
       await page.goto('https://www.hopewindcloud.com/#/login', { waitUntil: 'commit', timeout: 45000 });
@@ -1337,17 +1293,21 @@ async function collectHopewind() {
     });
 
     const monitorUrl = 'https://www.hopewindcloud.com/#/cloud/monitor-center/operation-monitor/index';
-    await page.goto(monitorUrl, { waitUntil: 'domcontentloaded', timeout: 45000 });
-    const ready = await Promise.race([
-      page.waitForSelector('.matrix-card', { timeout: 8000 }).then(() => 'cards').catch(() => null),
-      page.waitForSelector('input[placeholder*="用户名"]', { timeout: 8000 }).then(() => 'login').catch(() => null),
-    ]);
-    if (ready !== 'cards') {
+    const readySelector = '.matrix-card, input[placeholder*="账号"], input[placeholder*="用户名"]';
+    await page.goto(monitorUrl, { waitUntil: 'commit', timeout: 35000 });
+    if (!await page.waitForSelector(readySelector, { timeout: 20000 }).catch(() => null)) {
+      await page.reload({ waitUntil: 'commit', timeout: 20000 });
+      await page.waitForSelector(readySelector, { timeout: 25000 }).catch(() => {
+        throw new Error('禾望页面加载超时，未出现登录框或电站卡片，请检查网络');
+      });
+    }
+    if (!await page.locator('.matrix-card').count()) {
       await login();
       await page.goto(monitorUrl, { waitUntil: 'commit', timeout: 45000 });
       await page.waitForSelector('.matrix-card', { timeout: 20000 }).catch(() => {});
     }
     await page.waitForSelector('.matrix-card', { timeout: 60000 });
+    await page.locator('.matrix-card__header-title').first().waitFor({ state: 'visible' });
     await ctx.storageState({ path: path.join(AUTH, 'hopewind.json') }).catch(() => {});
 
     const cards = await page.locator('.matrix-card').evaluateAll((els) => els.map((card) => ({
@@ -1357,16 +1317,16 @@ async function collectHopewind() {
     })));
     const stations = cards.filter((c) => c.name).map((card) => {
       const cap = card.header.match(/([\d.]+)\s*(kWp|MWp)/i);
-      const power = card.body.match(/实时功率\s*([\d.]+)\s*kW/);
-      const today = card.body.match(/日发电量\s*([\d.]+)\s*度/);
+      const power = card.body.match(/实时功率\s*[：:]?\s*([\d.,]+\s*[kM]?W)/i);
+      const today = card.body.match(/日发电量\s*[：:]?\s*([\d.,]+\s*(?:度|[kM]?W[·.]?h))/i);
       const alarm = card.body.match(/报警\s*(\d+)\s*个/);
-      const status = /报警/.test(card.body) ? 'warning' : /离线/.test(card.body) ? 'offline' : 'normal';
+      const status = /离线/.test(card.body) ? 'offline' : Number(alarm?.[1]) > 0 ? 'warning' : 'normal';
       return {
         name: card.name,
         status,
         capacityKwp: cap ? Number(cap[1]) * (cap[2].toLowerCase() === 'mwp' ? 1000 : 1) : null,
-        powerKw: power ? Number(power[1]) : null,
-        todayKwh: today ? Number(today[1]) : null,
+        powerKw: measure(power?.[1]),
+        todayKwh: measure(today?.[1]),
         alarmCount: alarm ? Number(alarm[1]) : 0,
         detail: card.body.match(/逆变器数量\s*(\d+)\s*台/)?.[0] || '',
       };
@@ -1377,6 +1337,7 @@ async function collectHopewind() {
     const old = snapshot.platforms.find((p) => p.id === 'hopewind') || { id: 'hopewind', name: '禾望云', short: '禾望', stations: [], capacityKwp: 0, powerKw: 0, todayKwh: 0 };
     const prevStations = new Map((old?.stations || []).map((x) => [x.name, x]));
     const hopewindNodes = Object.fromEntries(dynamicNodes.entries());
+    const retryBudgetMs = 85000;
 
     for (const st of stations) {
       const prev = prevStations.get(st.name);
@@ -1388,14 +1349,32 @@ async function collectHopewind() {
     }
 
     // 并发打开各电站设备页并使用动态元素等待，避免 4x20s 固定空等导致逆变器数据超时丢失
-    const deviceResults = await Promise.all(stations.map(async (st) => {
+    // Associate each popup with its own card before opening the next one.
+    // Once the popup is assigned, the individual device pages load concurrently.
+    let opening = Promise.resolve();
+    const openCard = async (station) => {
+      const title = page.locator('.matrix-card__header-title').filter({ hasText: station.name });
+      const index = (await title.allInnerTexts()).findIndex(t => t.trim() === station.name);
+      if (index < 0) return null;
+      const pending = page.waitForEvent('popup', { timeout: 6500 }).catch(() => null);
+      await title.nth(index).click({ timeout: 4500 }).catch(() => {});
+      return pending;
+    };
+    const readStationDevices = async (st) => {
       const nodeEntry = Object.entries(hopewindNodes).find(([k]) => sameStationName(k, st.name));
       const node = nodeEntry ? nodeEntry[1] : null;
-      if (!node) return { name: st.name, error: '未捕获到设备页节点 ID' };
       let dp;
       try {
-        dp = await ctx.newPage();
-        await dp.goto('https://www.hopewindcloud.com/#/cloud/details/device-details/index?type=plant&node=' + node, { waitUntil: 'domcontentloaded', timeout: 25000 });
+        const pending = opening.then(() => openCard(st));
+        opening = pending.then(() => {}, () => {});
+        dp = await pending;
+        if (!dp && !node) return { name: st.name, error: '未获得电站设备页' };
+        const fromCard = Boolean(dp);
+        dp ||= await ctx.newPage();
+        const watch = observeDevices(dp, 'hopewind');
+        if (!fromCard) {
+          await dp.goto('https://www.hopewindcloud.com/#/cloud/details/device-details/index?type=plant&node=' + encodeURIComponent(node), { waitUntil: 'domcontentloaded', timeout: 25000 });
+        }
         await waitUntil(async () => {
           const hasTab = await dp.getByText('设备', { exact: true }).last().isVisible().catch(() => false);
           const hasRow = await dp.locator('.el-table__body .el-table__row').first().isVisible().catch(() => false);
@@ -1412,31 +1391,33 @@ async function collectHopewind() {
         }
         await dp.locator('.el-table__body .el-table__row').first().waitFor({ state: 'visible', timeout: 18000 }).catch(() => {});
         await dp.waitForTimeout(800);
-        const rows = await dp.locator('.el-table__body .el-table__row').evaluateAll((rs) =>
-          rs.map((r) => [...r.querySelectorAll('.el-table__cell, td')].map((c) => (c.innerText || '').trim()))
-        );
-        return { name: st.name, rows };
+        const { devices, complete } = await watch.read();
+        return { name: st.name, devices, complete };
       } catch (e) {
         return { name: st.name, error: String(e.message || e).replace(/\x1b\[[0-9;]*m/g, '').slice(0, 80) };
       } finally {
         if (dp) await dp.close().catch(() => {});
       }
-    }));
+    };
+    const deviceResults = await Promise.all(stations.map(readStationDevices));
+    // A failed script load can leave one popup blank. Retry that station only.
+    if (Date.now() - t0 < retryBudgetMs) {
+      await Promise.all(deviceResults.map(async (result, index) => {
+        if (!result.devices?.length) deviceResults[index] = await readStationDevices(stations[index]);
+      }));
+    }
 
     for (const result of deviceResults) {
       const st = stations.find((x) => x.name === result.name);
       const prev = prevStations.get(result.name);
-      if (result.rows?.length) {
-        st.devices = result.rows.map((c) => ({
-          name: c[3], sn: c[4], model: c[7] || '—',
-          status: /离线|断连/.test(c[1]) ? 'offline' : /告警|报警|故障/.test(c[1]) ? 'warning' : /待机|休眠|停机/.test(c[1]) ? 'standby' : ((parseFloat(c[14]) || 0) > 0 ? 'normal' : 'standby'),
-          runStatus: c[1] || '并网运行', pAc: parseFloat(c[14]) || 0,
-          todayKwh: parseFloat(c[19]) || null, totalKwh: parseFloat(c[22]) || null,
-          temp: null, updatedAt: nowIso,
-        }));
+      if (result.devices?.length) {
+        st.devices = result.devices;
         st.deviceCount = st.devices.length;
         st.deviceUpdatedAt = nowIso;
-        st.deviceNote = '来自运行概况 > 设备';
+        const expected = Number(st.detail.match(/\d+/)?.[0]);
+        const missing = st.devices.filter(d => d.pAc == null || d.todayKwh == null).length;
+        st.deviceNote = !result.complete || (expected && expected !== st.deviceCount) ? '设备数量未与站点汇总核齐' :
+          missing ? missing + ' 台设备功率或日发未读到' : '来自运行概况 > 设备';
         delete st.deviceError;
       } else if (prev?.devices?.length) {
         st.devices = prev.devices;
@@ -1447,7 +1428,7 @@ async function collectHopewind() {
         st.deviceError = '设备明细读取失败' + (result.error ? '：' + result.error : '');
       }
     }
-    console.log(`[hopewind] devices done in ${Date.now() - t0}ms: ${deviceResults.map((r) => r.name + '=' + (r.rows?.length || 0)).join(', ')}`);
+    console.log(`[hopewind] devices done in ${Date.now() - t0}ms: ${deviceResults.map((r) => r.name + '=' + (r.devices?.length || 0)).join(', ')}`);
 
     const alarms = stations.filter((s) => s.alarmCount > 0).map((s) => ({
       platform: '禾望云', station: s.name, device: '逆变器', level: 'warning', title: '电站报警', detail: `平台显示报警 ${s.alarmCount} 个`, time: '当前', status: '待处理',
@@ -1475,6 +1456,7 @@ async function collectHopewind() {
 
 
 async function collectWe() {
+  const definitions = requireWeStations(localPlatforms);
   const { ctx, page } = await newPage('we-goodwe');
   try {
     try {
@@ -1498,26 +1480,6 @@ async function collectWe() {
       if (result.status !== 200 || !result.json) throw new Error(`WE 接口异常 ${result.status}`);
       return result.json;
     };
-    const definitions = [
-      {
-        id: '180666294906710016',
-        name: '重庆红旗杰勋车轮639.74KW分布式光伏场站',
-        points: [
-          { name: '总关口监测点', deviceName: '红旗关口红外', id: '1809141330178342912' },
-          { name: '并网1监测点', deviceName: '红旗1并网远红外', id: '1806663802809352192' },
-          { name: '并网2监测点', deviceName: '红旗2并网远红外', id: '1806663861873541120' },
-        ],
-      },
-      {
-        id: '181533891088101376',
-        name: '常州鼎智智能控制科技1.48MW分布式光伏场站',
-        points: [
-          { name: '总关口监测点', deviceName: '鼎智关口红外', id: '1815340576028098560' },
-          { name: '并网1监测点', deviceName: '鼎智1并网红外', id: '1815340601151979520' },
-          { name: '并网2监测点', deviceName: '鼎智2并网红外', id: '1815340641933197312' },
-        ],
-      },
-    ];
     const stations = await Promise.all(definitions.map(async (station) => {
       const points = await Promise.all(station.points.map(async (point) => {
         const json = await api(`/api/run-sentinel/terminal_collector/dataCollector/${point.id}/running_data`);
@@ -1562,10 +1524,17 @@ async function collectWe() {
 let snapshot;
 try {
   snapshot = JSON.parse(await readFile(SNAPSHOT, 'utf8'));
-} catch {
+} catch (error) {
+  if (error.code !== 'ENOENT') {
+    await browser.close();
+    throw new Error('原快照读取失败，停止采集以保留原文件');
+  }
   snapshot = { meta: {}, platforms: [] };
 }
-if (!snapshot || typeof snapshot !== 'object') snapshot = { meta: {}, platforms: [] };
+if (!snapshot || typeof snapshot !== 'object' || Array.isArray(snapshot) || (snapshot.platforms != null && !Array.isArray(snapshot.platforms))) {
+  await browser.close();
+  throw new Error('原快照格式异常，停止采集以保留原文件');
+}
 if (!snapshot.meta || typeof snapshot.meta !== 'object') snapshot.meta = {};
 if (!Array.isArray(snapshot.platforms)) snapshot.platforms = [];
 
@@ -1603,6 +1572,8 @@ if (platformFilterRaw) {
 const refreshT0 = Date.now();
 const timings = {};
 const failures = [];
+// Only successful platform updates may produce new measurements.
+const freshIds = new Set();
 function classifyFailure(message) {
   if (/ERR_BLOCKED_BY_CLIENT|ERR_BLOCKED|blocked by client/i.test(message)) return 'blocked';
   if (/Timeout|timed out|超时/i.test(message)) return 'timeout';
@@ -1612,6 +1583,7 @@ function classifyFailure(message) {
 }
 
 const wePromise = (async () => {
+  if (platformFilterRaw && !platformFilterRaw.split(",").map(s => s.trim()).includes("we-goodwe")) return { ok: null, skipped: true };
   const t = Date.now();
   try {
     const data = await collectWe();
@@ -1663,6 +1635,7 @@ await Promise.allSettled(jobs.map(async ([id, fn]) => {
     }
     timings[id] = Date.now() - t;
     if (value) {
+      freshIds.add(id);
       const index = snapshot.platforms.findIndex((p) => p.id === id);
       if (index >= 0) snapshot.platforms[index] = { ...snapshot.platforms[index], ...value, fetchStatus: 'live' };
       else snapshot.platforms.push({ id, ...value, fetchStatus: 'live' });
@@ -1695,13 +1668,13 @@ delete snapshot.weHistory;
 snapshot.meta.generatedAt = nowIso;
 snapshot.meta.date = today;
 snapshot.meta.refreshing = false;
-snapshot.meta.lastRefreshAt = nowIso;
+if (freshIds.size) snapshot.meta.lastRefreshAt = nowIso;
 snapshot.meta.refreshDurationMs = Date.now() - refreshT0;
 snapshot.meta.refreshTimings = timings;
 snapshot.meta.refreshMessage = `${failures.length
   ? `已刷新 ${jobs.length - failures.length} 个平台，${failures.length} 个平台未完成；`
-  : `${jobs.length} 个平台已刷新（耗时 ${((Date.now() - refreshT0) / 1000).toFixed(1)}s）；`}华鹰、智慧光伏可点击“输入验证码”更新；${weResult.ok ? 'WE 计量底码已更新；' : 'WE 平台登录失效，保留上次底码；'}禾望云已用新账号接入。`;
-snapshot.meta.refreshWarning = failures.length > 0 || !weResult.ok;
+  : `${jobs.length} 个平台已刷新（耗时 ${((Date.now() - refreshT0) / 1000).toFixed(1)}s）；`}华鹰、智慧光伏可点击“输入验证码”更新；${weResult.skipped ? '' : weResult.ok ? 'WE 计量底码已更新；' : 'WE 平台登录失效，保留上次底码；'}禾望云已用新账号接入。`;
+snapshot.meta.refreshWarning = failures.length > 0 || weResult.ok === false;
 snapshot.meta.failures = failures;
 snapshot.meta.weRefreshOk = weResult.ok;
 snapshot.meta.weRefreshError = weResult.ok ? null : weResult.error;
@@ -1722,9 +1695,13 @@ if (stringCache.size) {
 await writeJsonAtomic(SNAPSHOT, snapshot);
 try {
   const { appendAlarms, recordTelemetry } = await import('./ops-store.mjs');
-  appendAlarms(snapshot, nowIso);
-  recordTelemetry(snapshot, nowIso);
+  const fresh = { partial: Boolean(platformFilterRaw || failures.length), platforms: snapshot.platforms.filter(p => freshIds.has(p.id)) };
+  if (freshIds.size) {
+    appendAlarms(fresh, nowIso);
+    recordTelemetry(fresh, nowIso);
+  }
 } catch (err) {
+  process.exitCode = 1;
   console.error('[ops-store] record failed:', err?.message || err);
 }
 await writeJsonAtomic(RESULT, {

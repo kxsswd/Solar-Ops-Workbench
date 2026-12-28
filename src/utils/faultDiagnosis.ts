@@ -145,10 +145,14 @@ const RULES: DiagnosisRule[] = [
 ];
 
 export function diagnoseDeviceOrStation(
-  status: "offline" | "warning" | "standby" | "normal" | "unmonitored",
+  status: "offline" | "warning" | "standby" | "normal" | "unmonitored" | "unknown",
   rawText?: string,
   extra?: { powerKw?: number; tempC?: number | null; alarmCount?: number; offlineDevices?: number }
 ): FaultDiagnosis {
+  if (status === "unknown") return {
+    title: "数据缺失", summary: "平台没有返回可用的功率和运行状态",
+    causes: ["设备列表或测量字段未返回"], solutions: ["重新采集并与平台设备页核对"],
+  };
   const text = String(rawText || "").trim();
 
   // 1. 优先按平台真实告警/状态关键词精准命中规则库

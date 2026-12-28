@@ -1,3 +1,5 @@
+import { canonicalPlatform, uniquePlant } from "../../collector/isolarcloud.mjs";
+import { stationResolver } from "../utils/telemetry";
 import { DEFAULT_DOCS_META } from "../data/defaultDocsMeta";
 import { PV_PLATFORMS } from "../data/platforms";
 import {
@@ -31,6 +33,8 @@ const GOODWE_MIN_CAPACITY_KWP = 195;
 export interface BridgeHealthInfo {
   ok: boolean;
   refreshing: boolean;
+  snapshotRevision?: number;
+  schedule?: { minutes: number; nextAt: number | null; lastAt: number | null; lastError: string | null };
   lastStartedAt?: string | null;
   lastFinishedAt?: string | null;
   lastError?: string | null;
@@ -63,8 +67,9 @@ function mapRawDevices(lp: any, ls: any, sid: string, stationShort: string, star
   for (const d of ls.devices || []) {
     const rawPow = Number(d.powerKw ?? d.pAc ?? 0) || 0;
     const rawRun = String(d.runStatus || d.statusText || "").trim();
-    let dStatus = normalizeDeviceStatus(d.status, rawRun, rawPow);
-    const safeId = `${lp.id}-${startIdx + out.length + 1}-${String(d.sn || d.name || out.length).replace(/[^A-Za-z0-9_-]/g, "-").slice(0, 42)}`;
+    const powerMissing = (d.powerKw ?? d.pAc) == null || String(d.powerKw ?? d.pAc).trim() === "" || !Number.isFinite(Number(d.powerKw ?? d.pAc));
+    const dStatus = normalizeDeviceStatus(d.status, rawRun, rawPow, powerMissing);
+    const safeId = [lp.id, ls.name, d.sn || d.deviceId || d.name || startIdx + out.length].join("::");
     out.push({
       id: safeId,
       sid,
@@ -85,9 +90,13 @@ function mapRawDevices(lp: any, ls: any, sid: string, stationShort: string, star
           ? "告警（存在故障/异常）"
           : dStatus === "standby"
           ? "待机（在线无出力）"
-          : "正常运行（并网发电）"),
+          : dStatus === "unknown" ? "功率未读到" : "正常运行（并网发电）"),
       powerKw: rawPow,
+      powerMissing,
+      energyMissing: (d.todayKwh ?? d.proToday) == null,
+      cached: !!ls.deviceError || lp.fetchStatus !== "live",
       todayKwh: Number(d.todayKwh ?? d.proToday ?? 0) || 0,
+      totalMissing: (d.totalKwh ?? d.proTotal) == null,
       totalMwh: Number(((Number(d.totalKwh ?? d.proTotal ?? 0) || 0) / 1000).toFixed(2)),
       tempC: d.tempC ?? d.temp ?? null,
       lastSeen: String(d.updatedAt || ls.lastUpdate || "").replace("T", " ").slice(0, 16),
@@ -102,13 +111,16 @@ function mapRawDevices(lp: any, ls: any, sid: string, stationShort: string, star
 function normalizeDeviceStatus(
   rawStatus?: string,
   rawRunText?: string,
-  powerKw = 0
-): "offline" | "warning" | "standby" | "normal" {
+  powerKw = 0,
+  missing = false
+): InverterDevice["status"] {
   const combined = `${rawStatus || ""} ${rawRunText || ""}`.toLowerCase();
   if (/offline|离线|断连|通讯中断|未连接|掉线/.test(combined)) return "offline";
   if (/warning|alarm|fault|故障|告警|报警|异常|保护停机/.test(combined)) return "warning";
+  if (!missing && powerKw > 0) return "normal";
   if (/standby|待机|休眠|停机|夜间|无功率|无出力|等待/.test(combined)) return "standby";
   // 在线且无告警，但当前无发电出力 → 明确归为「待机」
+  if (missing) return /并网|正常|normal/.test(combined) ? "normal" : "unknown";
   if (powerKw <= 0) return "standby";
   return "normal";
 }
@@ -120,12 +132,26 @@ function fmtHM(iso?: string): string {
   return `${String(d.getHours()).padStart(2, "0")}:${String(d.getMinutes()).padStart(2, "0")}`;
 }
 
+function matchSolarLedger(list: any[], keys: string[]) {
+  const candidates = keys.map(norm).filter(s=>s.length>=2);
+  for (const key of candidates) {
+    const found = list.filter(s=>[s.name,...(s.aliases || [])].some(n=>norm(n)===key));
+    if (found.length) return found.length === 1 ? found[0] : null;
+  }
+  const related = list.filter(s=>candidates.some(k=>{
+    const n=norm(s.name);
+    return n.length >= 3 && k.length>=3 && (k.includes(n) || n.includes(k));
+  }));
+  return related.length === 1 ? related[0] : null;
+}
+
 export function mergeRawSnapshotWithLedger(
   rawLive: any,
   ledger: LedgerBundle | null,
   sourceLabel: string
 ): WorkbenchSnapshot {
   const livePlatforms: any[] = (Array.isArray(rawLive?.platforms) ? rawLive.platforms : []).map((p: any) => {
+    if (p?.id === "isolarcloud") return canonicalPlatform(p);
     if (p?.id !== "goodwe") return p;
     const keptStations = (p.stations || []).filter((s: any) => {
       const cap = Number(s?.capacityKwp ?? 0);
@@ -161,9 +187,9 @@ export function mergeRawSnapshotWithLedger(
       if (!lp) continue;
       const target = norm(pm.platName);
       const list: any[] = (lp.stations || []).filter((x: any) => !isGarbageStationName(x.name));
-      let ls = list.find((x) => norm(x.name) === target);
-      if (!ls) ls = list.find((x) => target && target.length >= 2 && (norm(x.name).includes(target) || target.includes(norm(x.name))));
-      if (!ls && stShortNorm.length >= 2) ls = list.find((x) => norm(x.name).includes(stShortNorm));
+      let ls = lp.id === "isolarcloud" ? matchSolarLedger(list,[pm.platName,st.short,st.full]) : list.find((x) => norm(x.name) === target);
+      if (!ls && lp.id !== "isolarcloud") ls = list.find((x) => target && target.length >= 2 && (norm(x.name).includes(target) || target.includes(norm(x.name))));
+      if (!ls && lp.id !== "isolarcloud" && stShortNorm.length >= 2) ls = list.find((x) => norm(x.name).includes(stShortNorm));
       if (ls && !used.has(`${lp.id}::${ls.name}`)) {
         used.add(`${lp.id}::${ls.name}`);
         matched.push({ lp, ls });
@@ -174,7 +200,7 @@ export function mergeRawSnapshotWithLedger(
     if (!matched.length && (stShortNorm.length >= 2 || stFullNorm.length >= 3)) {
       for (const lp of livePlatforms) {
         const list: any[] = (lp.stations || []).filter((x: any) => !isGarbageStationName(x.name));
-        const ls = list.find((x) => {
+        const ls = lp.id === "isolarcloud" ? matchSolarLedger(list,[st.short,st.full]) : list.find((x) => {
           if (used.has(`${lp.id}::${x.name}`)) return false;
           const xNorm = norm(x.name);
           const xRaw = String(x.name || "").replace(/\s+/g, "").toLowerCase();
@@ -184,7 +210,7 @@ export function mergeRawSnapshotWithLedger(
           if (stFullNorm.length >= 3 && (xNorm.includes(stFullNorm) || stFullNorm.includes(xNorm))) return true;
           return false;
         });
-        if (ls) {
+        if (ls && !used.has(lp.id + "::" + ls.name)) {
           used.add(`${lp.id}::${ls.name}`);
           matched.push({ lp, ls });
         }
@@ -211,6 +237,7 @@ export function mergeRawSnapshotWithLedger(
       const lsNorm = norm(ls.name);
       const stNorm = norm(st.short);
       const platMatchedAlarms = (lp.alarms || []).filter((a: any) => {
+        if (lp.id === "isolarcloud") return uniquePlant(lp.stations, a.station) === ls;
         const aStation = norm(a.station || "");
         if (!aStation) return false;
         return aStation === lsNorm || aStation.includes(lsNorm) || lsNorm.includes(aStation) || (stNorm.length >= 2 && aStation.includes(stNorm));
@@ -304,12 +331,14 @@ export function mergeRawSnapshotWithLedger(
 
     let status: StationStatus = "unmonitored";
     if (matched.length) {
-      if ((devices.length > 0 && off === devices.length) || (devices.length === 0 && matched.every((m) => m.ls.status === "offline"))) {
+      if ((devices.length > 0 && off === devices.length) || matched.every((m) => m.ls.status === "offline")) {
         status = "offline";
-      } else if (off > 0 || warn > 0 || alarmCount > 0 || matched.some((m) => m.ls.status === "warning" || m.ls.status === "offline")) {
+      } else if (off > 0 || warn > 0 || alarmCount > 0 || alarms.length > 0 || matched.some((m) => m.ls.status === "warning" || m.ls.status === "offline")) {
         status = "warning";
+      } else if (powerKw <= 0 && matched.some(m => m.ls.powerKw == null || m.ls.powerMissing)) {
+        status = "unknown";
       } else if (
-        (devices.length > 0 && standby === devices.length) ||
+        (powerKw <= 0 && devices.length > 0 && standby === devices.length) ||
         (powerKw <= 0 && devices.every((d) => d.powerKw <= 0))
       ) {
         status = "standby";
@@ -343,6 +372,10 @@ export function mergeRawSnapshotWithLedger(
 
     stationRows.push({
       ...st,
+      sampledAt: matched.length && matched.every(m => m.lp.fetchStatus === "live") ? matched[0].lp.lastUpdated || rawLive.meta?.lastRefreshAt : undefined,
+      powerMissing: !matched.length || matched.some(m => m.ls.powerMissing || m.ls.powerKw == null),
+      energyMissing: !matched.length || matched.some(m => m.ls.energyMissing || m.ls.todayKwh == null),
+      deviceNotice: matched.map(({ls}) => ls.deviceError || ls.deviceNote).filter(Boolean).join(" · "),
       status,
       powerKw,
       todayKwh,
@@ -360,6 +393,7 @@ export function mergeRawSnapshotWithLedger(
               short: pdef?.short || lp.short || lp.id,
               color: pdef?.color || "#64748b",
               platName: ls.name,
+              aliases: ls.aliases,
               status: ls.status === "offline" ? "offline" : ls.status === "warning" || (ls.alarmCount || 0) > 0 ? "warning" : "normal",
               alarms: Number(ls.alarmCount) || 0,
               mode: lp.fetchStatus === "live" ? "live" : "cache",
@@ -388,6 +422,7 @@ export function mergeRawSnapshotWithLedger(
       // 合并电站级 + 平台级告警（与台账电站逻辑保持一致，避免告警明细为空）
       const lsNorm = norm(ls.name);
       const platMatchedAlarms = (lp.alarms || []).filter((a: any) => {
+        if (lp.id === "isolarcloud") return uniquePlant(lp.stations, a.station) === ls;
         const aStation = norm(a.station || "");
         if (!aStation) return false;
         return aStation === lsNorm || aStation.includes(lsNorm) || lsNorm.includes(aStation);
@@ -476,11 +511,13 @@ export function mergeRawSnapshotWithLedger(
       }
 
       let extStatus: StationStatus = "normal";
-      if ((extDevices.length > 0 && extOff === extDevices.length) || (extDevices.length === 0 && ls.status === "offline")) {
+      if ((extDevices.length > 0 && extOff === extDevices.length) || ls.status === "offline") {
         extStatus = "offline";
-      } else if (extOff > 0 || extWarn > 0 || extAlarmCount > 0 || ls.status === "warning" || ls.status === "offline") {
+      } else if (extOff > 0 || extWarn > 0 || extAlarmCount > 0 || extAlarms.length > 0 || ls.status === "warning") {
         extStatus = "warning";
-      } else if ((extDevices.length > 0 && extStandby === extDevices.length) || (extPower <= 0 && extDevices.every((d) => d.powerKw <= 0))) {
+      } else if (ls.powerKw == null || ls.powerMissing) {
+        extStatus = "unknown";
+      } else if ((extPower <= 0 && extDevices.length > 0 && extStandby === extDevices.length) || (extPower <= 0 && extDevices.every((d) => d.powerKw <= 0))) {
         extStatus = "standby";
       }
       if (extAlarmCount === 0 && extAlarms.length > 0) {
@@ -541,6 +578,7 @@ export function mergeRawSnapshotWithLedger(
             short: pdef?.short || lp.id,
             color: pdef?.color || "#64748b",
             platName: ls.name,
+            aliases: ls.aliases,
             status: extStatus === "offline" ? "offline" : extStatus === "warning" ? "warning" : "normal",
             alarms: extAlarmCount,
             mode: lp.fetchStatus === "live" ? "live" : "cache",
@@ -548,6 +586,10 @@ export function mergeRawSnapshotWithLedger(
           },
         ],
         status: extStatus,
+        sampledAt: lp.fetchStatus === "live" ? lp.lastUpdated || rawLive.meta?.lastRefreshAt : undefined,
+        powerMissing: ls.powerMissing || ls.powerKw == null,
+        energyMissing: ls.energyMissing || ls.todayKwh == null,
+        deviceNotice: ls.deviceError || ls.deviceNote,
         powerKw: extPower,
         todayKwh: Number(ls.todayKwh) || 0,
         alarmCount: extAlarmCount,
@@ -566,7 +608,8 @@ export function mergeRawSnapshotWithLedger(
     offline: 1,
     standby: 2,
     normal: 3,
-    unmonitored: 4,
+    unknown: 4,
+    unmonitored: 5,
   };
   stationRows.sort((a, b) => statusWeight[a.status] - statusWeight[b.status] || b.alarmCount - a.alarmCount || a.id.localeCompare(b.id));
 
@@ -584,8 +627,10 @@ export function mergeRawSnapshotWithLedger(
       stations: sts.length,
       devices: sts.reduce((acc, s) => acc + (s.devices?.length || 0), 0),
       capKwp: sts.reduce((acc, s) => acc + (Number(s.capacityKwp) || 0), 0),
-      powerKw: sts.reduce((acc, s) => acc + (Number(s.powerKw) || 0), 0),
-      todayKwh: sts.reduce((acc, s) => acc + (Number(s.todayKwh) || 0), 0),
+      powerMissingCount: sts.filter(s => s.powerMissing || s.powerKw == null).length,
+      energyMissingCount: sts.filter(s => s.energyMissing || s.todayKwh == null).length,
+      powerKw: sts.reduce((acc, s) => acc + (s.powerMissing ? 0 : Number(s.powerKw) || 0), 0),
+      todayKwh: sts.reduce((acc, s) => acc + (s.energyMissing ? 0 : Number(s.todayKwh) || 0), 0),
       alarms: sts.reduce((acc, s) => acc + (Number(s.alarmCount) || 0), 0),
       needsCaptcha: pdef.needsCaptcha,
     };
@@ -627,14 +672,20 @@ export function mergeRawSnapshotWithLedger(
 
   const weMetering: Record<string, WeMeteringStation> = normalizeRawWeStations(rawLive?.wePlatform?.stations || []);
   const weCapturedAt =
-    rawLive?.wePlatform?.lastUpdated || rawLive?.meta?.lastRefreshAt || rawLive?.meta?.generatedAt || null;
+    rawLive?.wePlatform?.lastUpdated || null;
   const weMeteringHistory = mergeAndSaveWeMeteringHistory(
     weMetering,
     rawLive?.weMeteringHistory,
     weCapturedAt
   );
 
-  const alarmHistory = mergeAndSaveAlarmHistory(historyAlarms, rawLive?.alarmHistory);
+  const resolve = stationResolver(stationRows);
+  const backendAlarms = rawLive?.alarmHistory?.map((record: any) => {
+    const a = record.alarm || record;
+    const sid = a.sid || resolve(a.platformId + "::" + a.station) || resolve(a.station || "");
+    return { ...record, alarm: { ...a, sid } };
+  });
+  const alarmHistory = mergeAndSaveAlarmHistory(historyAlarms, backendAlarms);
 
   const builtSnapshot: WorkbenchSnapshot = {
     meta: {
@@ -661,7 +712,15 @@ export function mergeRawSnapshotWithLedger(
   return builtSnapshot;
 }
 
-export async function ensureWindowsEmbeddedCollector(): Promise<{ ok: boolean; url: string; message: string }> {
+type EngineStatus = { ok: boolean; url: string; message: string };
+let starting: Promise<EngineStatus> | null = null;
+
+export function ensureWindowsEmbeddedCollector(): Promise<EngineStatus> {
+  if (!starting) starting = startCollector().finally(() => { starting = null; });
+  return starting;
+}
+
+async function startCollector(): Promise<EngineStatus> {
   try {
     const { invoke } = await import("@tauri-apps/api/core");
     return await invoke<{ ok: boolean; url: string; message: string }>("ensure_embedded_collector");
@@ -719,6 +778,21 @@ export async function fetchBridgeHealth(baseUrl: string, token?: string): Promis
   return res.data;
 }
 
+export async function syncWindowsSchedule(settings: AppSettings, credentials: Record<string, PlatformCredential>) {
+  const {url} = await ensureWindowsEmbeddedCollector();
+  const minutes = settings.mode === "custom-server" || settings.mode === "demo" ? 0 : settings.autoRefreshMinutes || 0;
+  if (minutes) {
+    const platforms = Object.fromEntries(Object.entries(credentials).filter(([, c]) => c.username || c.password));
+    if (Object.keys(platforms).length) {
+      const sync = await bridgeHttpJson("POST", url + "/api/credentials/sync", { platforms });
+      if (!sync.ok) throw new Error("定时采集账号同步失败");
+    }
+  }
+  const result = await bridgeHttpJson("POST", url + "/api/schedule", { autoRefreshMinutes: minutes });
+  if (!result.ok) throw new Error("调度设置同步失败，请检查本机引擎版本");
+  return url;
+}
+
 export async function loadWorkbenchData(
   settings: AppSettings,
   runtimePlatform: RuntimePlatform
@@ -759,7 +833,11 @@ export async function loadWorkbenchData(
   const cachedRaw = loadCachedRawLive();
   if (cachedRaw) {
     const label = runtimePlatform === "android" ? "Android 手机本机直采" : "本机本地快照";
-    const merged = mergeRawSnapshotWithLedger(cachedRaw, ledger, label);
+    const fallback = runtimePlatform === "windows" ? {
+        ...cachedRaw,
+        platforms: (cachedRaw.platforms || []).map((p: any) => ({ ...p, fetchStatus: "cache" })),
+      } : cachedRaw;
+    const merged = mergeRawSnapshotWithLedger(fallback, ledger, label);
     saveCachedSnapshot(merged);
     return merged;
   }
@@ -814,10 +892,11 @@ export async function runWindowsEmbeddedCollection(
 
   onProgress?.("正在使用本机网络并发直采各光伏平台…");
   const startRes = await bridgeHttpJson("POST", `${base}/api/refresh`, {});
-  if (!startRes.ok) throw new Error(`启动采集失败 (HTTP ${startRes.status})`);
+  if (!startRes.ok) throw new Error(startRes.data?.error || "启动采集失败");
 
-  // 轮询直到本轮采集完成（最长 180 秒）
-  const deadline = Date.now() + 180_000;
+  // 等待采集完成，包含平台重试时间。
+  const deadline = Date.now() + 300_000;
+  let finished = false;
   while (Date.now() < deadline) {
     await new Promise((r) => setTimeout(r, 2000));
     const health = await fetchBridgeHealth(base);
@@ -825,6 +904,7 @@ export async function runWindowsEmbeddedCollection(
       onProgress?.(`正在直采：${health.logs[health.logs.length - 1]}`);
     }
     if (!health.refreshing) {
+      finished = true;
       if (health.lastError && !health.hasSnapshot) {
         throw new Error(`采集失败：${health.lastError}`);
       }
@@ -832,6 +912,7 @@ export async function runWindowsEmbeddedCollection(
     }
   }
 
+  if (!finished) throw new Error("采集仍在进行，稍后将自动同步");
   const snapRes = await bridgeHttpJson<any>("GET", `${base}/api/snapshot`);
   if (!snapRes.ok) throw new Error("本轮采集未生成有效快照，请检查账号密码或平台报错明细");
   const raw = snapRes.data;
@@ -868,9 +949,10 @@ export async function runAndroidNativeDirectCollect(
 
   const prevRaw = loadCachedRawLive() || { meta: {}, platforms: [] };
   const mergedPlatforms: any[] = Array.isArray(prevRaw.platforms) ? [...prevRaw.platforms] : [];
+  const collectedAt = new Date().toISOString();
   for (const p of result.platforms || []) {
     const idx = mergedPlatforms.findIndex((x) => x.id === p.id);
-    const stamped = { ...p, lastUpdated: new Date().toISOString(), fetchStatus: "live" };
+    const stamped = { ...p, lastUpdated: collectedAt, fetchStatus: "live" };
     if (idx >= 0) mergedPlatforms[idx] = stamped;
     else mergedPlatforms.push(stamped);
   }
@@ -880,7 +962,7 @@ export async function runAndroidNativeDirectCollect(
     platforms: mergedPlatforms,
     meta: {
       ...(prevRaw.meta || {}),
-      lastRefreshAt: new Date().toISOString(),
+      lastRefreshAt: collectedAt,
       refreshMessage: result.refreshMessage,
       failures: result.failures || [],
     },
@@ -904,18 +986,19 @@ export function mergeSinglePlatformPayload(
   const prevRaw = loadCachedRawLive() || { meta: {}, platforms: [] };
   const nextRaw = { ...prevRaw, meta: { ...(prevRaw.meta || {}) } };
 
+  const collectedAt = new Date().toISOString();
   if (platformId === "we-goodwe") {
-    nextRaw.wePlatform = payload;
+    nextRaw.wePlatform = { ...payload, lastUpdated: payload.lastUpdated || collectedAt };
   } else {
     const list: any[] = Array.isArray(prevRaw.platforms) ? [...prevRaw.platforms] : [];
     const idx = list.findIndex((p) => p.id === platformId);
-    const stamped = { ...payload, id: platformId, fetchStatus: "live", lastUpdated: new Date().toISOString() };
+    const stamped = { ...payload, id: platformId, fetchStatus: "live", lastUpdated: collectedAt };
     if (idx >= 0) list[idx] = { ...list[idx], ...stamped };
     else list.push(stamped);
     nextRaw.platforms = list;
   }
 
-  nextRaw.meta.lastRefreshAt = new Date().toISOString();
+  nextRaw.meta.lastRefreshAt = collectedAt;
   nextRaw.meta.failures = (nextRaw.meta.failures || []).filter((f: any) => f.id !== platformId);
   saveCachedRawLive(nextRaw);
 

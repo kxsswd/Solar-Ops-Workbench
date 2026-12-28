@@ -1,3 +1,4 @@
+import { readMobileConfig } from "./services/privatePlatforms";
 import React, { useCallback, useEffect, useState } from "react";
 import {
   Activity,
@@ -23,6 +24,8 @@ import { buildAndroidExtractorJs } from "./services/androidExtractors";
 import {
   bridgeHttpJson,
   ensureWindowsEmbeddedCollector,
+  fetchBridgeHealth,
+  syncWindowsSchedule,
   loadWorkbenchData,
   mergeRawSnapshotWithLedger,
   mergeSinglePlatformPayload,
@@ -141,9 +144,6 @@ export default function App() {
 
   // 初始化加载 & Windows 自动拉起内置采集引擎
   useEffect(() => {
-    if (runtimePlatform === "windows") {
-      ensureWindowsEmbeddedCollector().catch(() => {});
-    }
     refreshViewData(settings, true);
   }, []);
 
@@ -177,7 +177,7 @@ export default function App() {
         });
         setSnapshot(merged);
         setTelemetryHistory(merged.telemetryHistory || loadTelemetryHistory());
-        notify("本机全平台直采完成，页面已更新");
+        notify(merged.meta.refreshMessage || "本机采集已结束", !!merged.meta.failures?.length);
       } else if (runtimePlatform === "android") {
         setCollectProgress("正在通过手机本机网络直连采集…");
         const merged = await runAndroidNativeDirectCollect(credentials);
@@ -195,14 +195,39 @@ export default function App() {
     }
   }, [runtimePlatform, settings, credentials, notify, refreshViewData]);
 
+  // Only the local Bridge starts scheduled jobs. Window focus only reads changes.
   useEffect(() => {
-    const mins = settings.autoRefreshMinutes || 0;
-    if (runtimePlatform !== "windows" || mins <= 0) return;
-    const timer = window.setInterval(() => {
-      handleTriggerDirectRefresh();
-    }, mins * 60_000);
-    return () => window.clearInterval(timer);
-  }, [runtimePlatform, settings.autoRefreshMinutes, handleTriggerDirectRefresh]);
+    if (runtimePlatform !== "windows") return;
+    let cancelled = false, busy = false, base = "", revision = -1;
+    const check = async () => {
+      if (cancelled || busy) return;
+      busy = true;
+      try {
+        if (!base) base = await syncWindowsSchedule(settings, credentials);
+        if (cancelled || settings.mode === "custom-server" || settings.mode === "demo") return;
+        const health = await fetchBridgeHealth(base);
+        if (health.refreshing || !health.hasSnapshot || !health.snapshotRevision || revision === health.snapshotRevision) return;
+        const data = await loadWorkbenchData(settings, runtimePlatform);
+        if (cancelled || data.meta.sourceLabel !== "Windows 本机内置直采") return;
+        revision = health.snapshotRevision;
+        setSnapshot(data);
+        setTelemetryHistory(data.telemetryHistory || loadTelemetryHistory());
+      } catch (e: any) {
+        base = "";
+        if (!cancelled) notify(e?.message || "后台同步失败", true);
+      } finally { busy = false; }
+    };
+    void check();
+    const timer = window.setInterval(check, 60000);
+    window.addEventListener("focus", check);
+    document.addEventListener("visibilitychange", check);
+    return () => {
+      cancelled = true;
+      window.clearInterval(timer);
+      window.removeEventListener("focus", check);
+      document.removeEventListener("visibilitychange", check);
+    };
+  }, [runtimePlatform, settings, credentials, notify]);
 
   const handleOpenCaptchaPlatform = async (platformId: string, platformName: string) => {
     try {
@@ -225,11 +250,16 @@ export default function App() {
     const cred = credentials[platformId] || { username: "", password: "" };
     const bridge = (window as any).NativeAndroidCollector;
     if (bridge && typeof bridge.openPlatformCollector === "function") {
-      const extractJs = buildAndroidExtractorJs(platformId);
+      const config = readMobileConfig();
+      if ((platformId === "zhihui" && !config.zhihuiUrl) || (platformId === "we-goodwe" && !config.weStations.length)) {
+        notify("请先在账号与本地设置中导入对应的私有平台配置", true);
+        return;
+      }
+      const extractJs = buildAndroidExtractorJs(platformId, config.weStations);
       bridge.openPlatformCollector(
         pdef.id,
         pdef.name,
-        pdef.url,
+        platformId === "zhihui" ? config.zhihuiUrl : pdef.url,
         cred.username || "",
         cred.password || "",
         extractJs
@@ -246,6 +276,7 @@ export default function App() {
     setSnapshot((prev) =>
       mergeRawSnapshotWithLedger(rawLive, bundle, prev?.meta.sourceLabel || "本地导入台账")
     );
+    if (runtimePlatform === "windows") void refreshViewData(settings, true);
   };
 
   const activeDocsRoots = Array.from(
@@ -459,7 +490,7 @@ export default function App() {
                 telemetryHistory={telemetryHistory}
                 onSaveManualMonthly={(monthKey, kwh, sid) => {
                   const next = saveManualMonthlyEnergy(monthKey, kwh, sid);
-                  setTelemetryHistory(next);
+                  setTelemetryHistory(prev => ({ ...prev, manualMonthlyEnergy: next.manualMonthlyEnergy }));
                   notify(`已保存 ${monthKey} 发电量补录记录`);
                 }}
                 runtimePlatform={runtimePlatform}
@@ -564,7 +595,7 @@ export default function App() {
 
       {/* 弹窗与抽屉 */}
       <StationDrawer
-        station={selectedStation}
+        station={selectedStation ? snapshot?.stations.find(s => s.id === selectedStation.id) || null : null}
         docsMeta={snapshot?.docsMeta || []}
         supportsLocalDocs={supportsLocalDocs}
         localFiles={localDocFiles}
@@ -576,7 +607,7 @@ export default function App() {
       />
 
       <InverterModal
-        inverter={selectedInverter}
+        inverter={selectedInverter ? snapshot?.stations.find(s => s.id === selectedInverter.sid)?.inverters.find(d => d.id === selectedInverter.id) || null : null}
         telemetryHistory={telemetryHistory}
         onClose={() => setSelectedInverter(null)}
       />

@@ -201,7 +201,7 @@ pub async fn run_direct_collect(creds_json: String) -> Result<DirectCollectResul
         ("goodwe", "固德威（总）"),
         ("hopewind", "禾望云"),
         ("zhihui", "智慧光伏"),
-        ("greenpower", "华鹰游艇"),
+        ("greenpower", "华鹰"),
         ("we-goodwe", "固德威 WE 计量"),
     ];
 

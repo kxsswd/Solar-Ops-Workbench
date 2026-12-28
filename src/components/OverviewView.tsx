@@ -49,8 +49,15 @@ const STATUS_WEIGHT: Record<StationStatus, number> = {
   offline: 1,
   standby: 2,
   normal: 3,
-  unmonitored: 4,
+  unknown: 4,
+  unmonitored: 5,
 };
+
+function summaryReading(value: number, count: number, missing = 0, format: (n: number) => string) {
+  if (!count) return "—";
+  if (missing >= count) return "未读到";
+  return format(value) + (missing ? "（部分）" : "");
+}
 
 export const OverviewView: React.FC<Props> = ({
   snapshot,
@@ -124,6 +131,8 @@ export const OverviewView: React.FC<Props> = ({
       standbyCount,
       normalCount,
       monitoredCount: monitoredStations.length,
+      powerMissingCount: monitoredStations.filter(s => s.powerMissing).length,
+      energyMissingCount: monitoredStations.filter(s => s.energyMissing).length,
       totalAlarms,
     };
   }, [snapshot, monitoredStations]);
@@ -201,7 +210,7 @@ export const OverviewView: React.FC<Props> = ({
   const visibleHistoricalAlarms = useMemo<HistoricalAlarmRecord[]>(() => {
     const list = snapshot.alarmHistory || [];
     if (!allowedSidsForPlatform) return list;
-    return list.filter((a) => !a.sid || allowedSidsForPlatform.has(a.sid) || a.platformId === selectedPlatformId);
+    return list.filter((a) => (!!a.sid && allowedSidsForPlatform.has(a.sid)) || a.platformId === selectedPlatformId);
   }, [snapshot.alarmHistory, allowedSidsForPlatform, selectedPlatformId]);
 
   const offlineAndStandbyStations = useMemo(() => {
@@ -395,7 +404,7 @@ export const OverviewView: React.FC<Props> = ({
             </span>
             <Zap className="w-4 h-4 text-teal-600" />
           </div>
-          <div className="text-xl sm:text-2xl font-bold text-teal-700 mt-1.5">{fmtPower(stats.powerKw)}</div>
+          <div className="text-xl sm:text-2xl font-bold text-teal-700 mt-1.5">{summaryReading(stats.powerKw, stats.monitoredCount, stats.powerMissingCount, fmtPower)}</div>
           <div className="text-[11px] text-teal-700 font-medium mt-1">点击查看总/电站/逆变器功率曲线 →</div>
         </button>
 
@@ -411,7 +420,7 @@ export const OverviewView: React.FC<Props> = ({
             </span>
             <Cpu className="w-4 h-4 text-sky-600" />
           </div>
-          <div className="text-xl sm:text-2xl font-bold text-slate-900 mt-1.5">{fmtEnergy(stats.todayKwh)}</div>
+          <div className="text-xl sm:text-2xl font-bold text-slate-900 mt-1.5">{summaryReading(stats.todayKwh, stats.monitoredCount, stats.energyMissingCount, fmtEnergy)}</div>
           <div className="text-[11px] text-sky-700 font-medium mt-1">点击查看年/月/日发电量柱状图 →</div>
         </button>
 
@@ -492,11 +501,11 @@ export const OverviewView: React.FC<Props> = ({
                     </span>
                   </div>
                   <div className="mt-2 flex items-baseline justify-between">
-                    <span className="text-sm font-bold text-slate-900">{fmtPower(p.powerKw)}</span>
+                    <span className="text-sm font-bold text-slate-900">{summaryReading(p.powerKw, p.stations, p.powerMissingCount, fmtPower)}</span>
                     <span className="text-[11px] text-slate-500">{p.stations} 站 / {p.devices} 台</span>
                   </div>
                   <div className="mt-1 flex items-center justify-between text-[11px] text-slate-400">
-                    <span>日发 {fmtEnergy(p.todayKwh)}</span>
+                    <span>日发 {summaryReading(p.todayKwh, p.stations, p.energyMissingCount, fmtEnergy)}</span>
                     <span className={p.alarms > 0 ? "text-rose-600 font-semibold" : ""}>
                       {p.alarms > 0 ? `${p.alarms} 告警` : p.updated}
                     </span>
@@ -614,8 +623,8 @@ export const OverviewView: React.FC<Props> = ({
                     </div>
                     <div className="text-xs text-slate-500 mt-1 flex items-center gap-3 flex-wrap">
                       <span>{st.capMwp.toFixed(2)} MWp</span>
-                      <span>功率 {fmtPower(st.powerKw)}</span>
-                      <span>日发 {fmtEnergy(st.todayKwh)}</span>
+                      <span>功率 {st.powerMissing ? "未读到" : fmtPower(st.powerKw)}</span>
+                      <span>日发 {st.energyMissing ? "未读到" : fmtEnergy(st.todayKwh)}</span>
                       <span className={st.totalDevices > 0 ? "text-slate-600" : "text-slate-400"}>
                         {st.totalDevices > 0
                           ? `逆变器 ${st.totalDevices} 台（运行 ${runCnt} / 待机 ${sbCnt} / 告警 ${warnCnt} / 离线 ${offCnt}）`
@@ -833,7 +842,7 @@ export const OverviewView: React.FC<Props> = ({
                           <span className="text-xs font-semibold text-slate-900 truncate">{st.short}</span>
                           <StatusBadge status={st.status} small />
                         </div>
-                        <span className="text-[11px] text-slate-500 shrink-0">{fmtPower(st.powerKw)}</span>
+                        <span className="text-[11px] text-slate-500 shrink-0">{st.powerMissing ? "未读到" : fmtPower(st.powerKw)}</span>
                       </div>
                       <div className="text-[11px] text-slate-600">{diag.summary}</div>
                       <div className="text-[11px] text-slate-400">
@@ -961,7 +970,7 @@ export const OverviewView: React.FC<Props> = ({
                           <StatusBadge status={inv.status} small />
                         </div>
                         <div className="text-[11px] text-slate-500">
-                          {inv.stationShort} · {inv.platformShort} · 功率 {fmtPower(inv.powerKw)}
+                          {inv.stationShort} · {inv.platformShort} · 功率 {inv.powerMissing ? "未读到" : fmtPower(inv.powerKw)}
                         </div>
                         <div className="text-[11px] text-rose-700 truncate">{diag.title}</div>
                       </button>

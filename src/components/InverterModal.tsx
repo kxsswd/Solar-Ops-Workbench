@@ -15,11 +15,11 @@ export const InverterModal: React.FC<Props> = ({ inverter, telemetryHistory, onC
   const powerPoints = useMemo<ChartPoint[]>(() => {
     if (!inverter) return [];
     return (telemetryHistory.samples || [])
-      .filter((pt) => pt.inverters && Object.prototype.hasOwnProperty.call(pt.inverters, inverter.id))
+      .filter((pt) => Number.isFinite(pt.inverters?.[inverter.id]))
       .map((pt) => ({
         label: pt.t.slice(11, 16),
         fullLabel: pt.t,
-        value: Number(pt.inverters?.[inverter.id] ?? 0) || 0,
+        value: Number(pt.inverters?.[inverter.id]),
       }));
   }, [inverter, telemetryHistory.samples]);
 
@@ -46,7 +46,7 @@ export const InverterModal: React.FC<Props> = ({ inverter, telemetryHistory, onC
               <StatusBadge status={inverter.status} small />
             </div>
             <p className="text-xs text-slate-500 mt-0.5">
-              {inverter.stationShort} · {inverter.platformShort} · SN: {inverter.sn || "—"}
+              {inverter.stationShort} · {inverter.platformShort} · SN: {inverter.sn || "未提供"}
             </p>
           </div>
           <button onClick={onClose} className="p-1.5 rounded-lg hover:bg-slate-100 text-slate-500">
@@ -58,15 +58,15 @@ export const InverterModal: React.FC<Props> = ({ inverter, telemetryHistory, onC
           <div className="grid grid-cols-2 sm:grid-cols-3 gap-2.5 text-xs">
             <div className="bg-slate-50 rounded-xl p-3 border border-slate-100">
               <div className="text-slate-400">当前功率</div>
-              <div className="text-sm font-bold text-teal-700 mt-1">{fmtPower(inverter.powerKw)}</div>
+              <div className="text-sm font-bold text-teal-700 mt-1">{inverter.powerMissing ? "未读到" : fmtPower(inverter.powerKw)}</div>
             </div>
             <div className="bg-slate-50 rounded-xl p-3 border border-slate-100">
               <div className="text-slate-400">当日发电</div>
-              <div className="text-sm font-bold text-slate-900 mt-1">{fmtEnergy(inverter.todayKwh)}</div>
+              <div className="text-sm font-bold text-slate-900 mt-1">{inverter.energyMissing ? "未读到" : fmtEnergy(inverter.todayKwh)}</div>
             </div>
             <div className="bg-slate-50 rounded-xl p-3 border border-slate-100">
               <div className="text-slate-400">累计发电</div>
-              <div className="text-sm font-bold text-slate-900 mt-1">{inverter.totalMwh} MWh</div>
+              <div className="text-sm font-bold text-slate-900 mt-1">{inverter.totalMissing ? "未读到" : inverter.totalMwh + " MWh"}</div>
             </div>
             <div className="bg-slate-50 rounded-xl p-3 border border-slate-100">
               <div className="text-slate-400">设备型号</div>

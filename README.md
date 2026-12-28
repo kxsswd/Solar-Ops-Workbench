@@ -1,3 +1,5 @@
+> **v1.1.1 升级提醒**　使用智慧光伏、WE 计量或锦浪排除项时，请在覆盖安装前阅读[私有平台配置与迁移说明](PRIVATE_PLATFORM_SETUP.md)，先备份并迁移。
+
 # 光伏运维统一工作台（Solar Ops Workbench）
 
 基于 **Tauri v2 + React 19 + TypeScript + Tailwind CSS v4** 构建的多平台光伏电站监控与运维工作台，一套代码托管在 GitHub，自动编译并分发 **Windows 桌面版、Android APK、iOS 免签网页版（PWA）**。

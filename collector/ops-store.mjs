@@ -1,3 +1,4 @@
+import { canonicalPlatform } from "./isolarcloud.mjs";
 // 运行期状态存储：告警历史（JSONL 追加）+ 功率/发电量时序历史 + WE 计量底码历史（JSONL 追加）+ 文档索引状态
 import fs from 'node:fs';
 import path from 'node:path';
@@ -26,7 +27,7 @@ function formatLocalParts(atIso = new Date().toISOString()) {
 
 function listAlarms(snapshot) {
   const out = [];
-  for (const p of (snapshot?.platforms || [])) {
+  for (const p of (snapshot?.platforms || []).map(canonicalPlatform)) {
     const platName = p.short || p.name || p.id;
     const platAlarmCountBefore = out.length;
     for (const a of (p.alarms || [])) {
@@ -129,21 +130,27 @@ export function readAlarmHistory({ days = 90, limit = 1500 } = {}) {
   return { total: out.length, records: out.slice(0, limit) };
 }
 
-export function readTelemetryHistory() {
+export function readTelemetryHistory(strict = false) {
   try {
     const raw = JSON.parse(fs.readFileSync(TELEMETRY_FILE, 'utf8'));
+    if (strict && (!Array.isArray(raw.samples) || !raw.dailyEnergy || typeof raw.dailyEnergy !== "object")) {
+      throw new Error("无法识别功率历史格式");
+    }
     return {
       samples: Array.isArray(raw.samples) ? raw.samples : [],
       dailyEnergy: raw.dailyEnergy && typeof raw.dailyEnergy === 'object' ? raw.dailyEnergy : {},
     };
-  } catch {
+  } catch (error) {
+    if (strict && error.code !== "ENOENT") throw error;
     return { samples: [], dailyEnergy: {} };
   }
 }
 
 export function recordTelemetry(snapshot, atIso = new Date().toISOString()) {
   try {
-    const store = readTelemetryHistory();
+    const store = readTelemetryHistory(true);
+    const inverters = Object.create(null);
+    if (!Number.isFinite(Date.parse(atIso))) throw new Error("采样时间无效");
     const { valid, localDate: dayKey, ts } = formatLocalParts(atIso);
     const pad = (n) => String(n).padStart(2, '0');
     const tLabel = `${dayKey} ${pad(valid.getHours())}:${pad(valid.getMinutes())}`;
@@ -152,33 +159,45 @@ export function recordTelemetry(snapshot, atIso = new Date().toISOString()) {
     let totalKwh = 0;
     const stations = {};
     const stationEnergies = {};
-    for (const p of snapshot?.platforms || []) {
+    for (const p of (snapshot?.platforms || []).map(canonicalPlatform)) {
       for (const st of p.stations || []) {
         if (!st?.name) continue;
         if (p.id === 'goodwe') {
           const cap = Number(st.capacityKwp || 0);
           if (cap > 0 && cap < GOODWE_MIN_CAPACITY_KWP) continue;
         }
-        const pw = Number((Number(st.powerKw) || 0).toFixed(2));
-        const en = Number((Number(st.todayKwh) || 0).toFixed(2));
-        totalKw += pw;
-        totalKwh += en;
-        stations[st.name] = pw;
-        stationEnergies[st.name] = en;
+        const key = p.id + "::" + st.name;
+        const numeric = value => value != null && String(value).trim() !== "" && Number.isFinite(Number(value));
+        if (numeric(st.powerKw) && !st.powerMissing) stations[key] = Number(Number(st.powerKw).toFixed(2));
+        if (numeric(st.todayKwh) && !st.energyMissing) stationEnergies[key] = Number(Number(st.todayKwh).toFixed(2));
+        if (!st.deviceError) for (const dev of st.devices || []) {
+          const id = dev.sn || dev.deviceId || dev.name;
+          const kw = dev.powerKw ?? dev.pAc;
+          if (id && numeric(kw)) inverters[key + "::" + id] = Number(kw);
+        }
       }
     }
     if (Object.keys(stations).length === 0) return store;
 
-    totalKw = Number(totalKw.toFixed(2));
-    totalKwh = Number(totalKwh.toFixed(2));
-
-    const lastIdx = store.samples.length - 1;
-    const pt = { t: tLabel, ts, totalKw, stations };
-    if (lastIdx >= 0 && Math.abs((store.samples[lastIdx].ts || 0) - ts) < 180000) {
-      store.samples[lastIdx] = pt;
-    } else if (!store.samples.some((s) => s.t === tLabel)) {
-      store.samples.push(pt);
-    }
+    const sum = obj => Number(Object.values(obj).reduce((s, n) => s + n, 0).toFixed(2));
+    totalKw = sum(stations);
+    totalKwh = sum(stationEnergies);
+    const pt = { t: tLabel, ts, totalKw, stations, inverters, partial: Boolean(snapshot.partial) };
+    const last = store.samples.at(-1);
+    // Coalesce rapid repeats of the same set of stations. Different subsets must not erase one another.
+    const sameSet = last && Object.keys(last.stations).length === Object.keys(stations).length &&
+      Object.keys(stations).every(k => Object.hasOwn(last.stations, k));
+    const existing = store.samples.findIndex(s => s.t === tLabel);
+    if (existing >= 0) {
+      const previous = store.samples[existing];
+      pt.stations = { ...previous.stations, ...stations };
+      pt.inverters = { ...previous.inverters, ...inverters };
+      pt.totalKw = sum(pt.stations);
+      pt.partial = Boolean(previous.partial && pt.partial);
+      store.samples[existing] = pt;
+    } else if (sameSet && ts >= last.ts && ts - last.ts < 180000 && last.t.startsWith(dayKey)) {
+      store.samples[store.samples.length - 1] = pt;
+    } else store.samples.push(pt);
 
     const cutoff = Date.now() - 30 * 86400000;
     store.samples = store.samples
@@ -197,10 +216,12 @@ export function recordTelemetry(snapshot, atIso = new Date().toISOString()) {
     };
 
     fs.mkdirSync(DATA, { recursive: true });
-    fs.writeFileSync(TELEMETRY_FILE, JSON.stringify(store, null, 2), 'utf8');
+    const tmp = TELEMETRY_FILE + "." + process.pid + ".tmp";
+    fs.writeFileSync(tmp, JSON.stringify(store), "utf8");
+    fs.renameSync(tmp, TELEMETRY_FILE);
     return store;
-  } catch {
-    return null;
+  } catch (error) {
+    throw new Error("无法安全更新功率历史，保留原文件", { cause: error });
   }
 }
 

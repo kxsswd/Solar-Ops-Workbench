@@ -1,3 +1,4 @@
+import { importMobileConfig } from "../services/privatePlatforms";
 import React, { useEffect, useState } from "react";
 import {
   Copy,
@@ -82,6 +83,14 @@ export const SettingsModal: React.FC<Props> = ({
         .catch(() => setBridgeHealth(null));
     }
   }, [open, settings, credentials, runtimePlatform]);
+
+  useEffect(() => {
+    if (!open || runtimePlatform !== "windows") return;
+    const timer = window.setInterval(() => {
+      fetchBridgeHealth(settings.localBridgeUrl).then(setBridgeHealth).catch(() => setBridgeHealth(null));
+    }, 15000);
+    return () => window.clearInterval(timer);
+  }, [open, settings.localBridgeUrl, runtimePlatform]);
 
   if (!open) return null;
 
@@ -250,6 +259,26 @@ export const SettingsModal: React.FC<Props> = ({
               </div>
 
               {/* 密码本模板与批量导入/导出 */}
+              {runtimePlatform === "windows" ? (
+                <p className="text-xs text-slate-600 break-all">
+                  智慧光伏入口与 WE 电表配置位于 %APPDATA%\com.solarops.workbench\collector-data\data\platforms.local.json。首次使用请将可信配置复制到此处，重启生效。
+                </p>
+              ) : runtimePlatform === "android" ? (
+                <label className="block text-xs text-slate-600">
+                  导入本机智慧光伏与 WE 配置，文件仅保存在本机
+                  <input type="file" accept=".json,application/json" className="block mt-1"
+                    onChange={async (e) => {
+                      const file = e.currentTarget.files?.[0];
+                      e.currentTarget.value = "";
+                      if (!file) return;
+                      try {
+                        if (await importMobileConfig(file)) onNotify("本机平台配置已更新");
+                      } catch {
+                        onNotify("导入失败，请检查本机平台配置文件格式和可用空间", true);
+                      }
+                    }} />
+                </label>
+              ) : null}
               <div className="flex flex-wrap items-center gap-2 bg-slate-50 border border-slate-200/80 rounded-xl p-3">
                 <button
                   type="button"
@@ -399,6 +428,13 @@ export const SettingsModal: React.FC<Props> = ({
                       <option value={60}>每 60 分钟自动采集</option>
                     </select>
                   </div>
+                  {bridgeHealth?.schedule && (
+                    <div className="space-y-1 text-xs text-slate-600" aria-live="polite">
+                      <div>上次自动触发 {bridgeHealth.schedule.lastAt ? new Date(bridgeHealth.schedule.lastAt).toLocaleString() : "尚未触发"}</div>
+                      <div>下次自动采集 {bridgeHealth.schedule.nextAt ? new Date(bridgeHealth.schedule.nextAt).toLocaleString() : "已关闭"}</div>
+                      {bridgeHealth.schedule.lastError && <div className="text-amber-700">{bridgeHealth.schedule.lastError}</div>}
+                    </div>
+                  )}
                   {bridgeHealth?.lanUrls && bridgeHealth.lanUrls.length > 0 && (
                     <div className="space-y-1.5">
                       <div className="text-[11px] text-slate-500">

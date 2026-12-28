@@ -20,6 +20,12 @@ credentials.meta.json
 .env
 .env.*
 
+*.local.md
+*.local.json
+*credentials*.json
+src-tauri/resources/
+src-tauri/gen/schemas/
+
 # OS & editor
 .DS_Store
 Thumbs.db

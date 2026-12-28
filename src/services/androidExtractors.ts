@@ -1,9 +1,10 @@
+import type { MeterDefinition } from "../../collector/platform-config.mjs";
 /**
  * Android 原生 WebView 内置直采提取脚本（通过 NativeAndroidCollector 在已登录会话中执行）
  * 每个脚本在对应光伏平台域名内执行 fetch，复用该域的真实 Cookie 与 localStorage，
  * 将统一格式的平台快照 JSON 回调给 window.AndroidExtractCallback.onResult(platformId, json)。
  */
-export function buildAndroidExtractorJs(platformId: string): string {
+export function buildAndroidExtractorJs(platformId: string, meters: MeterDefinition[] = []): string {
   const cb = (pid: string, body: string) => `
     (async function(){
       try {
@@ -91,26 +92,8 @@ export function buildAndroidExtractorJs(platformId: string): string {
     return cb(
       "we-goodwe",
       `
-      var defs = [
-        {
-          id: '180666294906710016',
-          name: '重庆红旗杰勋车轮639.74KW分布式光伏场站',
-          points: [
-            { name: '总关口监测点', deviceName: '红旗关口红外', id: '1809141330178342912' },
-            { name: '并网1监测点', deviceName: '红旗1并网远红外', id: '1806663802809352192' },
-            { name: '并网2监测点', deviceName: '红旗2并网远红外', id: '1806663861873541120' }
-          ]
-        },
-        {
-          id: '181533891088101376',
-          name: '常州鼎智智能控制科技1.48MW分布式光伏场站',
-          points: [
-            { name: '总关口监测点', deviceName: '鼎智关口红外', id: '1815340576028098560' },
-            { name: '并网1监测点', deviceName: '鼎智1并网红外', id: '1815340601151979520' },
-            { name: '并网2监测点', deviceName: '鼎智2并网红外', id: '1815340641933197312' }
-          ]
-        }
-      ];
+      var defs = ${JSON.stringify(meters)};
+      if (!defs.length) throw new Error("请先导入本机 WE 电表配置");
       var stations = [];
       for (var i = 0; i < defs.length; i++) {
         var st = defs[i];
